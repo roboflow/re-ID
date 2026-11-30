@@ -84,6 +84,42 @@ def _parse_crop_path(path: Path) -> tuple[str, int, int]:
     return sequence, track_id, int(frame)
 
 
+def _read_sequence_identities(image_paths: Sequence[str], labels: np.ndarray) -> dict[str, list[int]]:
+    """Read each identity's sequence from the path of its first crop, and group the identities by sequence.
+
+    A crop's path names its sequence, ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches``
+    writes it.
+
+    Args:
+        image_paths: Path of each crop.
+        labels: Identity of each crop, numbered from 0.
+
+    Returns:
+        The identities of each sequence, keyed by the sequence's name.
+
+    Raises:
+        ValueError: If a path doesn't name its sequence.
+    """
+    # Read each identity's sequence from the path of its first crop
+    identity_to_sequence: dict[int, str] = {}
+    for path, label in zip(image_paths, labels.tolist()):
+        try:
+            sequence, _, _ = _parse_crop_path(Path(path))
+        except ValueError as error:
+            raise ValueError(
+                "sample_per_sequence and classification_loss_per_sequence read each crop's sequence from its path, "
+                "named {sequence}_{track}/{sequence}_{frame}.jpg as generate_mot_patches writes it, but got "
+                f"{path}. Leave them off for crops named another way."
+            ) from error
+        identity_to_sequence.setdefault(label, sequence)
+
+    # Group the identities by sequence
+    sequence_to_identities: dict[str, list[int]] = {}
+    for identity, sequence in identity_to_sequence.items():
+        sequence_to_identities.setdefault(sequence, []).append(identity)
+    return sequence_to_identities
+
+
 @dataclass
 class PatchGenerationStats:
     """Summary counts from :func:`generate_mot_patches`."""

@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 import pytest
 
-from reid.data.mot import generate_mot_patches
+from reid.data.mot import _read_sequence_identities, generate_mot_patches
 
 _FRAME_HEIGHT, _FRAME_WIDTH = 128, 64
 
@@ -300,3 +300,14 @@ class TestOutputFolder:
         generate_mot_patches(mot_root, output, split="full", sequences=["SEQ-02"])
 
         assert _identity_folders(output) == ["SEQ-01_1", "SEQ-02_1"]
+
+
+class TestReadingCrops:
+    """Each identity's sequence, read back from the paths of the crops ``generate_mot_patches`` writes."""
+
+    def test_groups_the_identities_by_the_sequence_in_their_crop_paths(self) -> None:
+        image_paths = ["b_7/b_000000.jpg", "a_3/a_000000.jpg", "b_7/b_000001.jpg", "b_9/b_000000.jpg"]
+
+        sequence_to_identities = _read_sequence_identities(image_paths, np.array([1, 0, 1, 2]))
+
+        assert sequence_to_identities == {"b": [1, 2], "a": [0]}  # identity 0 is track 3 of a, 1 and 2 are 7 and 9 of b

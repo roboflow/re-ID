@@ -40,15 +40,16 @@ from reid.catalog import ModelCard, save_model_config
 from reid.checks import validate_int_at_least, validate_positive_int
 from reid.crop_dataset import CropDataset
 from reid.data import ReIDSplit
+from reid.data.mot import _read_sequence_identities
 from reid.eval import EvaluationProtocol, ReassociationProtocol, ReIDResult, RetrievalProtocol
 from reid.eval.metrics import _compute_reid_metrics, distance_matrix
 from reid.loaders import load_state_dict, resolve_load_plan, resolve_weights
 from reid.preprocessing import ReIDPreprocessing
 from reid.training.epoch import LOSS_NAMES, train_one_epoch
-from reid.training.losses import TripletLoss
+from reid.training.losses import TripletLoss, _ClassificationLossPerSequence
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
 from reid.training.plots import save_embeddings_plot, select_embeddings_plot_crops, show_in_notebook
-from reid.training.sampling import PKSampler, build_sequence_groups
+from reid.training.sampling import PKSampler
 from reid.training.schedule import SCHEDULERS_TRAIN_CANNOT_STEP, build_lr_schedule_with_warmup
 from reid.training.transforms import build_train_transform
 
@@ -280,6 +281,7 @@ class ReIDModel:
         identities_per_batch: int = 8,
         crops_per_identity: int = 4,
         sample_per_sequence: bool = False,
+        classification_loss_per_sequence: bool = False,
         lr: float = 3e-4,
         warmup_epochs: int = 5,
         weight_decay: float = 5e-4,
@@ -356,6 +358,15 @@ class ReIDModel:
                 fewer than ``identities_per_batch`` identities gives smaller batches, so an epoch sees fewer crops
                 than one pass. A sequence with a single identity is left out, with a warning. ``False`` mixes
                 sequences.
+            classification_loss_per_sequence: Compute ``classification_loss`` for each crop against the identities
+                of its own sequence only, for tracking crops where a person ID only holds inside its sequence, so a
+                person who appears in two sequences under two IDs isn't pushed away from themself. The sequence is
+                read from each crop's path, as for ``sample_per_sequence``, and the two can be on together.
+                ``classification_loss`` is then called once for each sequence in the batch, with that sequence's
+                crops and the logits of its identities only. So it must average over the crops it gets, with
+                ``reduction="mean"``, and it can't hold anything sized to every identity, such as class weights. A
+                sequence with a single identity gives its crops no classification loss, with a warning. ``False``
+                compares each crop with every identity.
             lr: Learning rate after the warmup.
             warmup_epochs: Epochs of linear warmup, where epoch ``i`` trains at ``lr * i / warmup_epochs``.
                 ``0`` starts at ``lr``.
@@ -408,8 +419,10 @@ class ReIDModel:
                 ``identities_per_batch``. Also if ``train`` can't step ``lr_scheduler``, ``lr_scheduler_kwargs`` come
                 without ``lr_scheduler``, ``trainable_when_frozen`` names a module the backbone doesn't have, the
                 augmentations change the crop's size, or ``output_dir`` holds another run's ``last/``, ``best/`` or
-                ``metrics.csv``. With ``sample_per_sequence``, also if a crop's path doesn't name its sequence or no
-                sequence holds 2 identities. With ``val_data``, also if ``checkpoint_metric`` isn't a metric of
+                ``metrics.csv``. With ``sample_per_sequence`` or ``classification_loss_per_sequence``, also if a crop's
+                path doesn't name its sequence or no sequence holds 2 identities. With
+                ``classification_loss_per_sequence``, also if ``classification_loss`` holds class weights or has a
+                ``reduction`` other than ``"mean"``. With ``val_data``, also if ``checkpoint_metric`` isn't a metric of
                 ``val_protocol``, or is ``"auto"`` with a protocol other than ``RetrievalProtocol`` or
                 ``ReassociationProtocol``, or if ``evaluate`` raises at any validation, such as on non-finite
                 embeddings after an epoch diverges, which ends the run.
@@ -437,6 +450,8 @@ class ReIDModel:
             lr_scheduler,
             lr_scheduler_kwargs,
             freeze_backbone_epochs,
+            classification_loss,
+            classification_loss_per_sequence,
         )
         transform = build_train_transform(self._preprocessing, augmentations)
 
@@ -449,9 +464,48 @@ class ReIDModel:
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-        # Batches of identities_per_batch identities with crops_per_identity crops each
+        # Number the identities from 0, and group them by sequence, read from their crops' paths, when an argument
+        # needs it
         identities, labels = np.unique(train_data.pids, return_inverse=True)
-        groups = build_sequence_groups(train_data.image_paths, labels) if sample_per_sequence else None
+        sequence_to_identities = None
+        if sample_per_sequence or classification_loss_per_sequence:
+            sequence_to_identities = _read_sequence_identities(train_data.image_paths, labels)
+            single = sorted(
+                sequence
+                for sequence, sequence_identities in sequence_to_identities.items()
+                if len(sequence_identities) == 1
+            )
+            if len(single) == len(sequence_to_identities):
+                raise ValueError(
+                    "sample_per_sequence and classification_loss_per_sequence need a sequence with at least 2 "
+                    "identities, since they compare each crop with the other identities of its sequence, but each "
+                    "sequence in train_data holds a single identity. Leave them off for this data."
+                )
+            if single:
+                warnings.warn(
+                    "Sequences with a single identity have no other identity of their sequence to compare their crops "
+                    f"with: {', '.join(single)}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        # With classification_loss_per_sequence, each crop is compared only with its own sequence's identities, so a
+        # sequence with a single identity gives its crops no classification loss
+        classification_loss_in_use = classification_loss
+        if classification_loss_per_sequence:
+            classification_loss_in_use = _ClassificationLossPerSequence(classification_loss, sequence_to_identities)
+
+        # With sample_per_sequence, each batch comes from one sequence and needs 2 identities, so the sequences with a
+        # single identity are left out
+        groups = None
+        if sample_per_sequence:
+            groups = [
+                sequence_identities
+                for sequence_identities in sequence_to_identities.values()
+                if len(sequence_identities) >= 2
+            ]
+
+        # Batches of identities_per_batch identities with crops_per_identity crops each
         if steps_per_epoch is None:
             num_batches = max(1, len(train_data) // (identities_per_batch * crops_per_identity))
         else:
@@ -468,7 +522,7 @@ class ReIDModel:
 
         # The new classification head, the optimizer over it and the backbone, the schedule and mixed precision
         head = self._classification_head(len(identities))
-        classification_loss.to(self._device)  # a loss may hold tensors, such as class weights
+        classification_loss_in_use.to(self._device)  # a loss may hold tensors, such as class weights
         embedding_loss.to(self._device)
         parameters = [*self._backbone.parameters(), *head.parameters()]
         optimizer_instance = optimizer(parameters, lr=lr, weight_decay=weight_decay, **(optimizer_kwargs or {}))
@@ -493,6 +547,7 @@ class ReIDModel:
                 "identities_per_batch": identities_per_batch,
                 "crops_per_identity": crops_per_identity,
                 "sample_per_sequence": sample_per_sequence,
+                "classification_loss_per_sequence": classification_loss_per_sequence,
                 "lr": lr,
                 "warmup_epochs": warmup_epochs,
                 "weight_decay": weight_decay,
@@ -544,7 +599,7 @@ class ReIDModel:
                     scaler,
                     device=self._device,
                     mixed_precision=use_mixed_precision,
-                    classification_loss=classification_loss,
+                    classification_loss=classification_loss_in_use,
                     embedding_loss=embedding_loss,
                     classification_loss_weight=classification_loss_weight,
                     embedding_loss_weight=embedding_loss_weight,
@@ -641,6 +696,8 @@ class ReIDModel:
         lr_scheduler: type[LRScheduler] | None,
         lr_scheduler_kwargs: dict[str, object] | None,
         freeze_backbone_epochs: int,
+        classification_loss: nn.Module,
+        classification_loss_per_sequence: bool,
     ) -> None:
         """Raise if the arguments of ``ReIDModel.train`` can't make a run, and warn about runs that would surprise."""
         if not isinstance(train_data, ReIDSplit):
@@ -679,6 +736,22 @@ class ReIDModel:
         if lr_scheduler is None and lr_scheduler_kwargs is not None:
             raise ValueError("lr_scheduler_kwargs needs an lr_scheduler to pass them to.")
         validate_int_at_least(freeze_backbone_epochs, "freeze_backbone_epochs", 0)
+        # The loss is called on one sequence's crops and identities at a time, and each result is weighted by its
+        # number of crops.
+        if classification_loss_per_sequence:
+            reduction = getattr(classification_loss, "reduction", "mean")
+            if reduction != "mean":
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss that averages over the crops, "
+                    f"since it is called on one sequence's crops at a time, but got reduction={reduction!r}. "
+                    'Build classification_loss with reduction="mean".'
+                )
+            if getattr(classification_loss, "weight", None) is not None:
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss without class weights, since "
+                    "it is called on one sequence's identities at a time and the weights cover all of them. Build it "
+                    "without weight."
+                )
         validate_int_at_least(plot_identities, "plot_identities", 0)
         child_names = {name for name, _ in self._backbone.named_children()}
         unknown = set(getattr(self._backbone, "trainable_when_frozen", ())) - child_names

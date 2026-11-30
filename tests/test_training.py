@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from matplotlib.figure import Figure
 from PIL import Image
 from torch.optim.lr_scheduler import OneCycleLR, StepLR
@@ -57,6 +58,15 @@ def crops(tmp_path: Path) -> ReIDSplit:
     return load_identity_folders(tmp_path / "crops")
 
 
+def _sequence_crops(root: Path, tracks_per_sequence: dict[str, int]) -> ReIDSplit:
+    """2 crops of each track of each sequence, named like ``generate_mot_patches`` output."""
+    for sequence, num_tracks in tracks_per_sequence.items():
+        for track_id in range(1, num_tracks + 1):
+            for frame in (0, 1):
+                write_mot_crop(root, sequence, track_id, frame)
+    return load_identity_folders(root)
+
+
 def _missing_crops(pids: list[int]) -> ReIDSplit:
     """A split whose images don't exist, so a check that runs after loading fails differently."""
     return ReIDSplit(
@@ -93,6 +103,18 @@ def run(tmp_path_factory: pytest.TempPathFactory) -> Run:
         model, load_identity_folders(root / "crops"), epochs=2, steps_per_epoch=None, output_dir=root / "out"
     )
     return model, history, root / "out"
+
+
+class _LogitsShapeLoss(nn.Module):
+    """Cross-entropy that records the shape of the logits it gets at each call, to tell which identities they cover."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shapes: list[tuple[int, ...]] = []
+
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        self.shapes.append(tuple(logits.shape))
+        return F.cross_entropy(logits, labels)
 
 
 class _ConstantLoss(nn.Module):
@@ -253,6 +275,39 @@ class TestTraining:
         assert history[0]["train/loss"] == pytest.approx(29.0)  # 2 x 7 + 3 x 5
         assert history[0]["train/classification_loss"] == pytest.approx(7.0)  # each part is logged before its weight
         assert history[0]["train/embedding_loss"] == pytest.approx(5.0)
+
+    def test_classification_loss_per_sequence_compares_each_crop_with_its_own_sequence(self, tmp_path: Path) -> None:
+        crops = _sequence_crops(tmp_path / "crops", {"a": 2, "b": 2})  # 4 identities, 2 in each sequence
+        loss = _LogitsShapeLoss()
+
+        _train(
+            _small_module(),
+            crops,
+            identities_per_batch=4,  # a batch of every identity, so it mixes both sequences
+            classification_loss=loss,
+            classification_loss_per_sequence=True,
+        )
+
+        assert loss.shapes == [(4, 2), (4, 2)]  # once per sequence, its 4 crops against its 2 identities
+
+    @pytest.mark.parametrize("flag", ["sample_per_sequence", "classification_loss_per_sequence"])
+    def test_warns_of_a_sequence_with_a_single_identity_with_a_per_sequence_flag(
+        self, tmp_path: Path, flag: str
+    ) -> None:
+        crops = _sequence_crops(tmp_path / "crops", {"a": 2, "b": 1})
+
+        with pytest.warns(UserWarning, match="Sequences with a single identity have no other identity.*: b."):
+            _train(_small_module(), crops, **{flag: True})
+
+    def test_sample_per_sequence_leaves_out_a_sequence_with_a_single_identity(self, tmp_path: Path) -> None:
+        crops = _sequence_crops(tmp_path / "crops", {"a": 2, "b": 1})
+        loss = _LogitsShapeLoss()
+
+        with pytest.warns(UserWarning, match="Sequences with a single identity"):
+            _train(_small_module(), crops, steps_per_epoch=5, classification_loss=loss, sample_per_sequence=True)
+
+        batch_sizes = [shape[0] for shape in loss.shapes]
+        assert batch_sizes == [4] * 5  # 2 crops of each of a's 2 identities, never b's lone identity
 
     def test_prints_one_line_per_epoch(self, crops: ReIDSplit, capsys: pytest.CaptureFixture[str]) -> None:
         _train(_small_module(), crops, epochs=2, lr=1e-3, verbose=True)
@@ -418,6 +473,7 @@ class TestOutputDir:
             "identities_per_batch": 2,
             "crops_per_identity": 2,
             "sample_per_sequence": False,
+            "classification_loss_per_sequence": False,
             "lr": 3e-4,
             "warmup_epochs": 0,
             "weight_decay": 5e-4,
@@ -608,16 +664,36 @@ class TestInputGuards:
                 _osnet(), _missing_crops([0, 0, 1, 1]), val_data=_missing_crops([0, 0, 1, 1]), checkpoint_metric="mAP"
             )
 
-    def test_rejects_crops_not_named_by_sequence_with_sample_per_sequence(self) -> None:
-        with pytest.raises(ValueError, match="sample_per_sequence=True reads each crop's sequence from its path"):
-            _train(_osnet(), _missing_crops([0, 0, 1, 1]), sample_per_sequence=True)  # crops named missing/0.jpg, ...
+    @pytest.mark.parametrize("flag", ["sample_per_sequence", "classification_loss_per_sequence"])
+    def test_rejects_crops_not_named_by_sequence_with_a_per_sequence_flag(self, flag: str) -> None:
+        with pytest.raises(ValueError, match="read each crop's sequence from its path"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{flag: True})  # crops named missing/0.jpg, ...
 
-    def test_rejects_sample_per_sequence_when_no_sequence_has_two_identities(self) -> None:
+    @pytest.mark.parametrize("flag", ["sample_per_sequence", "classification_loss_per_sequence"])
+    def test_rejects_a_per_sequence_flag_when_no_sequence_has_two_identities(self, flag: str) -> None:
         crops = ReIDSplit(
             image_paths=["missing/a_1/a_000000.jpg", "missing/a_1/a_000001.jpg", "missing/b_2/b_000000.jpg"],
             pids=np.array([0, 0, 1]),  # identity 0 alone in sequence a, identity 1 alone in sequence b
             camids=np.zeros(3, dtype=int),
         )
 
-        with pytest.raises(ValueError, match="needs a sequence with at least 2 identities"):
-            _train(_osnet(), crops, sample_per_sequence=True)
+        with pytest.raises(ValueError, match="need a sequence with at least 2 identities"):
+            _train(_osnet(), crops, **{flag: True})
+
+    def test_rejects_a_classification_loss_that_does_not_average_with_classification_loss_per_sequence(self) -> None:
+        with pytest.raises(ValueError, match="averages over the crops.*but got reduction='sum'"):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                classification_loss=nn.CrossEntropyLoss(reduction="sum"),
+                classification_loss_per_sequence=True,
+            )
+
+    def test_rejects_a_classification_loss_with_class_weights_with_classification_loss_per_sequence(self) -> None:
+        with pytest.raises(ValueError, match="needs a classification_loss without class weights"):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                classification_loss=nn.CrossEntropyLoss(weight=torch.ones(2)),
+                classification_loss_per_sequence=True,
+            )
