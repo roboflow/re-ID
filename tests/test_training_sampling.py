@@ -4,7 +4,9 @@
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
 
-"""``PKSampler``: batches of P identities with K crops each, and the per-sequence groups it can draw from."""
+"""``PKSampler``: batches of P identities with K crops each, and the identities of each sequence, read from the crop
+paths.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ from collections import Counter
 import numpy as np
 import pytest
 
-from reid.training.sampling import PKSampler, build_sequence_groups
+from reid.training.sampling import PKSampler, read_sequence_identities
 
 
 def test_crops_repeat_only_for_an_identity_with_fewer_than_k() -> None:
@@ -100,15 +102,14 @@ def test_an_identity_of_a_small_group_is_drawn_as_often_as_one_of_a_large_group(
 def test_groups_the_identities_of_each_sequence() -> None:
     image_paths = ["a_0/a_000000.jpg", "b_1/b_000000.jpg", "a_2/a_000000.jpg", "b_3/b_000000.jpg"]
 
-    groups = build_sequence_groups(image_paths, labels=np.array([0, 1, 2, 3]))
+    sequence_to_identities = read_sequence_identities(image_paths, labels=np.array([0, 1, 2, 3]))
 
-    assert groups == [[0, 2], [1, 3]]  # identities 0 and 2 are in sequence a, 1 and 3 in b
+    assert sequence_to_identities == {"a": [0, 2], "b": [1, 3]}  # identities 0 and 2 are in sequence a, 1 and 3 in b
 
 
-def test_leaves_out_a_sequence_with_a_single_identity_with_a_warning() -> None:
-    image_paths = ["a_0/a_000000.jpg", "a_1/a_000000.jpg", "b_2/b_000000.jpg"]
+def test_reads_the_sequence_of_each_identity_from_its_crop_paths() -> None:
+    image_paths = ["b_7/b_000000.jpg", "a_3/a_000000.jpg", "b_7/b_000001.jpg", "b_9/b_000000.jpg"]
 
-    with pytest.warns(UserWarning, match="Sequences with a single identity will be left out.*: b."):
-        groups = build_sequence_groups(image_paths, labels=np.array([0, 1, 2]))
+    sequence_to_identities = read_sequence_identities(image_paths, np.array([1, 0, 1, 2]))
 
-    assert groups == [[0, 1]]  # identity 2 is alone in sequence b
+    assert sequence_to_identities == {"b": [1, 2], "a": [0]}  # identity 0 is track 3 of a, 1 and 2 tracks 7 and 9 of b
