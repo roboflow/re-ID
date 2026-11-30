@@ -124,7 +124,19 @@ With `val_data`, `train` scores the model with `evaluate` before training and af
 
 Each epoch prints one line with its learning rate, losses and validation scores, after a line with the scores before training, and the run ends with the epoch it saved to `best/`:
 
-> **Output placeholder.** The Market-1501 run's lines, verbatim: before training, the first epochs, the last epochs and the best-epoch line, with `...` between.
+<!-- Source: reid-release/tutorials/executed/tut-market/how-to-train-reid-model.ipynb, the Market-1501 tutorial run (OSNet x1.0 from osnet_x1_0_msmt17_combineall, train's defaults, 40 epochs, Colab), printed lines verbatim. -->
+
+```text
+before training  val/map 76.45  val/rank1 98.00  val/rank5 98.00  val/rank10 99.00  val/minp 33.07
+epoch 1/40  lr 6.0e-05  train/loss 6.73  train/classification_loss 6.41  train/embedding_loss 0.31  val/map 78.10  val/rank1 96.00  val/rank5 99.00  val/rank10 99.00  val/minp 34.48
+epoch 2/40  lr 1.2e-04  train/loss 6.01  train/classification_loss 5.73  train/embedding_loss 0.29  val/map 79.89  val/rank1 98.00  val/rank5 99.00  val/rank10 99.00  val/minp 39.30
+epoch 3/40  lr 1.8e-04  train/loss 5.04  train/classification_loss 4.79  train/embedding_loss 0.26  val/map 82.12  val/rank1 98.00  val/rank5 98.00  val/rank10 99.00  val/minp 45.01
+epoch 4/40  lr 2.4e-04  train/loss 3.89  train/classification_loss 3.74  train/embedding_loss 0.15  val/map 92.64  val/rank1 99.00  val/rank5 100.00  val/rank10 100.00  val/minp 73.68
+...
+epoch 39/40  lr 3.0e-06  train/loss 1.13  train/classification_loss 1.11  train/embedding_loss 0.02  val/map 96.96  val/rank1 99.00  val/rank5 100.00  val/rank10 100.00  val/minp 85.26
+epoch 40/40  lr 3.0e-06  train/loss 1.13  train/classification_loss 1.11  train/embedding_loss 0.02  val/map 96.81  val/rank1 98.00  val/rank5 100.00  val/rank10 100.00  val/minp 85.32
+best epoch 39  val/map 96.96, saved in best/
+```
 
 The same rows come back from `train`. To plot them, from the returned list or later from a run's `metrics.csv`, use `plot_training_history`:
 
@@ -135,9 +147,9 @@ fig = plot_training_history(history)
 fig = plot_training_history("runs/my_run")
 ```
 
-> **Figure placeholder.** `plot_training_history` on the Market-1501 run, with the epoch saved to `best/` marked.
+![Training curves of OSNet x1.0 fine-tuned on Market-1501](../assets/training/market1501-training-history.png)
 
-<!-- ANALYSIS: what the curves show, read off the Market-1501 run. -->
+For the first 3 epochs the backbone is frozen except its final embedding layer, so validation mAP only climbs slowly, from 76.5 to 82.1. When the whole backbone unfreezes at epoch 4, mAP jumps to 92.6. Rank-1 starts at 98 and stays near 100, so on this small validation set of 100 people mAP is the score that shows progress. The learning rate drops to a tenth at epochs 31 and 36, and mAP keeps climbing slowly to its best, 96.96 at epoch 39, the epoch saved to `best/`.
 
 The model itself ends on the last epoch, so load `best/` to use the best one. Its validation score is the best of many tries on the same crops, so it overstates the picked epoch. Report the score on the test set, which neither training nor validation sees.
 
@@ -145,9 +157,9 @@ The model itself ends on the last epoch, so load `best/` to use the best one. It
 
 To see how training is going beyond the losses, look at a projection of the embeddings and check that the embeddings of each identity get closer together and form a cluster. With `val_data` and `output_dir`, `train` plots the embeddings of the `plot_identities` validation identities with the most crops, projected onto 2 dimensions with PCA, before training and after every epoch. The plots are saved in `embeddings/` in `output_dir`, and in a notebook each shows under its epoch's line.
 
-> **Figure placeholder.** Panels from the Market-1501 run's `embeddings/`: before training, an early epoch, the epoch the backbone unfreezes, and the last epoch.
+![Embeddings of 10 Market-1501 validation people before training and at epochs 2, 4 and 40](../assets/training/market1501-embeddings.webp)
 
-<!-- ANALYSIS: what the panels show, read off the real images. -->
+Before training, the pretrained model already keeps a few people apart, such as 105 and 1408, while others overlap. At epoch 4, right after the backbone unfreezes, almost every person forms a tight cluster of their own. By epoch 40 several clusters overlap again in these two dimensions, even though validation mAP is higher than at epoch 4, because a two-dimensional projection shows only part of the embedding. So read the plots to check that people separate, and judge the model by its validation scores.
 
 PCA is fitted again for every plot, so compare how tight each color is and how far it sits from the others, not where it lands.
 
