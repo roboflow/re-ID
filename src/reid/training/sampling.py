@@ -4,19 +4,16 @@
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
 
-"""PK batch sampling for re-ID training, and the identities of each sequence, read from the crop paths."""
+"""PK batch sampling for re-ID training, and the per-sequence groups it can draw from."""
 
 from __future__ import annotations
 
 import random
 from collections.abc import Iterator, Sequence
-from pathlib import Path
 
-import numpy as np
 from torch.utils.data import Sampler
 
 from reid.data.identity_crops import _indices_by_label
-from reid.data.mot import _parse_crop_path
 
 
 class PKSampler(Sampler[list[int]]):
@@ -95,46 +92,3 @@ class PKSampler(Sampler[list[int]]):
             unused = self._rng.sample(crops, len(crops))
         unused_crops[identity] = unused[self._crops_per_identity :]
         return unused[: self._crops_per_identity]
-
-
-def read_sequence_identities(image_paths: Sequence[str], labels: np.ndarray) -> dict[str, list[int]]:
-    """Read each identity's sequence from the path of its first crop, and group the identities by sequence.
-
-    A crop's path names its sequence, ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches``
-    writes it.
-
-    Args:
-        image_paths: Path of each crop.
-        labels: Identity of each crop, numbered from 0.
-
-    Returns:
-        The identities of each sequence, keyed by the sequence's name.
-
-    Raises:
-        ValueError: If a path doesn't name its sequence, or no sequence holds 2 identities.
-    """
-    # Read each identity's sequence from the path of its first crop
-    identity_to_sequence: dict[int, str] = {}
-    for path, label in zip(image_paths, labels.tolist()):
-        try:
-            sequence, _, _ = _parse_crop_path(Path(path))
-        except ValueError as error:
-            raise ValueError(
-                "sample_per_sequence and classification_loss_per_sequence read each crop's sequence from its path, "
-                "named {sequence}_{track}/{sequence}_{frame}.jpg as generate_mot_patches writes it, but got "
-                f"{path}. Leave them off for crops named another way."
-            ) from error
-        identity_to_sequence.setdefault(label, sequence)
-
-    # Group the identities by sequence
-    sequence_to_identities: dict[str, list[int]] = {}
-    for identity, sequence in identity_to_sequence.items():
-        sequence_to_identities.setdefault(sequence, []).append(identity)
-    # As many sequences as identities means each sequence holds a single identity
-    if len(sequence_to_identities) == len(identity_to_sequence):
-        raise ValueError(
-            "sample_per_sequence and classification_loss_per_sequence need a sequence with at least 2 identities, "
-            "since they compare each crop with the other identities of its sequence, but each sequence in train_data "
-            "holds a single identity. Leave them off for this data."
-        )
-    return sequence_to_identities

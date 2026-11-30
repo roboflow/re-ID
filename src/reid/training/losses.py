@@ -98,7 +98,8 @@ class _ClassificationLossPerSequence(nn.Module):
             # The logits of this sequence's crops for this sequence's identities only, so the other identities'
             # logits get no gradient from these crops
             sequence_logits = logits[in_sequence][:, identities]
-            # Each crop's label becomes the position of its identity among this sequence's identities
+            # nonzero lists this sequence's identities in ascending order, so searchsorted finds each crop's identity
+            # among them, and its position there is the crop's label once the logits are cut to them
             sequence_labels = torch.searchsorted(identities, labels[in_sequence])
             # loss averages over this sequence's crops, so weight it by their number to average over the whole batch
             total = total + in_sequence.sum() * self.loss(sequence_logits, sequence_labels)

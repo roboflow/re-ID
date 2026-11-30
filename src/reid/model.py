@@ -40,6 +40,7 @@ from reid.catalog import ModelCard, save_model_config
 from reid.checks import validate_int_at_least, validate_positive_int
 from reid.crop_dataset import CropDataset
 from reid.data import ReIDSplit
+from reid.data.mot import _read_sequence_identities
 from reid.eval import EvaluationProtocol, ReassociationProtocol, ReIDResult, RetrievalProtocol
 from reid.eval.metrics import _compute_reid_metrics, distance_matrix
 from reid.loaders import load_state_dict, resolve_load_plan, resolve_weights
@@ -48,7 +49,7 @@ from reid.training.epoch import LOSS_NAMES, train_one_epoch
 from reid.training.losses import TripletLoss, _ClassificationLossPerSequence
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
 from reid.training.plots import save_embeddings_plot, select_embeddings_plot_crops, show_in_notebook
-from reid.training.sampling import PKSampler, read_sequence_identities
+from reid.training.sampling import PKSampler
 from reid.training.schedule import SCHEDULERS_TRAIN_CANNOT_STEP, build_lr_schedule_with_warmup
 from reid.training.transforms import build_train_transform
 
@@ -468,8 +469,18 @@ class ReIDModel:
         identities, labels = np.unique(train_data.pids, return_inverse=True)
         sequence_to_identities = None
         if sample_per_sequence or classification_loss_per_sequence:
-            sequence_to_identities = read_sequence_identities(train_data.image_paths, labels)
-            single = sorted(sequence for sequence, identities in sequence_to_identities.items() if len(identities) == 1)
+            sequence_to_identities = _read_sequence_identities(train_data.image_paths, labels)
+            single = sorted(
+                sequence
+                for sequence, sequence_identities in sequence_to_identities.items()
+                if len(sequence_identities) == 1
+            )
+            if len(single) == len(sequence_to_identities):
+                raise ValueError(
+                    "sample_per_sequence and classification_loss_per_sequence need a sequence with at least 2 "
+                    "identities, since they compare each crop with the other identities of its sequence, but each "
+                    "sequence in train_data holds a single identity. Leave them off for this data."
+                )
             if single:
                 warnings.warn(
                     "Sequences with a single identity have no other identity of their sequence to compare their crops "
@@ -480,15 +491,19 @@ class ReIDModel:
 
         # With classification_loss_per_sequence, each crop is compared only with its own sequence's identities, so a
         # sequence with a single identity gives its crops no classification loss
-        loss_on_logits = classification_loss
+        classification_loss_in_use = classification_loss
         if classification_loss_per_sequence:
-            loss_on_logits = _ClassificationLossPerSequence(classification_loss, sequence_to_identities)
+            classification_loss_in_use = _ClassificationLossPerSequence(classification_loss, sequence_to_identities)
 
         # With sample_per_sequence, each batch comes from one sequence and needs 2 identities, so the sequences with a
         # single identity are left out
         groups = None
         if sample_per_sequence:
-            groups = [identities for identities in sequence_to_identities.values() if len(identities) >= 2]
+            groups = [
+                sequence_identities
+                for sequence_identities in sequence_to_identities.values()
+                if len(sequence_identities) >= 2
+            ]
 
         # Batches of identities_per_batch identities with crops_per_identity crops each
         if steps_per_epoch is None:
@@ -507,7 +522,7 @@ class ReIDModel:
 
         # The new classification head, the optimizer over it and the backbone, the schedule and mixed precision
         head = self._classification_head(len(identities))
-        loss_on_logits.to(self._device)  # a loss may hold tensors, such as class weights
+        classification_loss_in_use.to(self._device)  # a loss may hold tensors, such as class weights
         embedding_loss.to(self._device)
         parameters = [*self._backbone.parameters(), *head.parameters()]
         optimizer_instance = optimizer(parameters, lr=lr, weight_decay=weight_decay, **(optimizer_kwargs or {}))
@@ -584,7 +599,7 @@ class ReIDModel:
                     scaler,
                     device=self._device,
                     mixed_precision=use_mixed_precision,
-                    classification_loss=loss_on_logits,
+                    classification_loss=classification_loss_in_use,
                     embedding_loss=embedding_loss,
                     classification_loss_weight=classification_loss_weight,
                     embedding_loss_weight=embedding_loss_weight,

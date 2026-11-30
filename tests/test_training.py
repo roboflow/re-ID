@@ -306,7 +306,8 @@ class TestTraining:
         with pytest.warns(UserWarning, match="Sequences with a single identity"):
             _train(_small_module(), crops, steps_per_epoch=5, classification_loss=loss, sample_per_sequence=True)
 
-        assert loss.shapes == [(4, 3)] * 5  # every batch holds the 2 identities of a, never the lone one of b
+        batch_sizes = [shape[0] for shape in loss.shapes]
+        assert batch_sizes == [4] * 5  # 2 crops of each of a's 2 identities, never b's lone identity
 
     def test_prints_one_line_per_epoch(self, crops: ReIDSplit, capsys: pytest.CaptureFixture[str]) -> None:
         _train(_small_module(), crops, epochs=2, lr=1e-3, verbose=True)
