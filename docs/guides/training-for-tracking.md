@@ -87,8 +87,6 @@ An epoch draws about as many crops as the set holds. On tracking crops that make
 history = model.train(train_crops, val_data=val_crops, epochs=20, steps_per_epoch=1000)
 ```
 
-<!-- Source: 312,579 crops counted by the #34 notebook's crop cell and again by the study's control 6. Time: ConvNeXt-tiny with our recipe, sls-c-s42, 4,008 s on a Colab T4 (arm.json "seconds", validation on all of SportsMOT val included). 20 x 1000 x 32 = 640,000 draws. Full passes: 312,579 / 32 = 9,768 batches at 4,008 / 20,000 = 0.20 s each is about 33 minutes per pass, 10.9 hours for 20. -->
-
 Each epoch then draws 1000 batches of 32 crops, 32,000 crops in all, and the model is validated after each one. 20 such epochs see about twice as many crops as SportsMOT train holds and took about an hour on a Colab T4. 20 epochs that each pass over all 312,579 crops would take about 11 hours, and would validate the model only once every half hour.
 
 ## Keep training inside each sequence
@@ -111,8 +109,6 @@ history = model.train(train_crops, val_data=val_crops, classification_loss_per_s
 ```
 
 The triplet loss doesn't change, and still compares each crop with the other identities in its batch, drawn from the whole set. A sequence with a single identity has no one to compare its crops with, so they get no classification loss, and `train` warns about it. [Results](#results) shows how much it helps as the gap between frames grows, and in a tracker.
-
-<!-- Source: Rank-1 at the best/ epoch, seed 42 for every row. ConvNeXt-tiny: reid-release/numbers/loss_weights_sportsmot/outputs/C046_convnext_best.txt (sls-*-s42). FastReID SBS: outputs/C047_fastreid_best.txt (sls-sbs-*-s42); batches from one sequence seed 42 (sls-sbs-b-s42, finished 2026-11-30, best epoch 19, T4, snapshot 192d6ef9) is in outputs/C047_fastreid_best_2026-11-30.txt, same script. OSNet x1.0: outputs/C044_guide_arms.txt (g37_*, seed 42; trained from an earlier commit of the branch, pr37-16fa136dc28ff937, before the frozen snapshot, default and both on an L4, the other two on a T4; ConvNeXt-tiny and FastReID SBS all ran on a T4 from snapshot 192d6ef9). BatchNorm check: outputs/C045_bn_check.txt (card C045). -->
 
 ??? question "What about batches from one sequence?"
 
@@ -197,8 +193,6 @@ history = model.train(
 
 prints:
 
-<!-- Source: reid-release/numbers/loss_weights_sportsmot/executed/sls-c-s42/sls-c-s42.ipynb, the run behind the tracking results (card C046, seed 42, Colab T4), printed lines verbatim. -->
-
 ```text
 before training  val/rank1 39.78  val/mrr 56.55
 epoch 1/20  lr 6.0e-06  train/loss 3.19  train/classification_loss 2.74  train/embedding_loss 0.45  val/rank1 39.78  val/mrr 56.55
@@ -235,8 +229,6 @@ This section shows the results of the choices explained above, to find out what 
 
 How often the right player ranks first on SportsMOT val as the gap between frames grows.
 
-<!-- Source: Rank-1 at the best/ epoch, seed 42, scored with ReassociationProtocol on SportsMOT val. ConvNeXt-tiny: reid-release/numbers/loss_weights_sportsmot/outputs/C046_convnext_best.txt (sls-a-s42, sls-c-s42, the tracked models; card C046, verified). OSNet x1.0: outputs/C044_guide_arms.txt (g37_default, g37_clps; card C044). FastReID SBS: outputs/C047_fastreid_best.txt (sls-sbs-a-s42, sls-sbs-c-s42; card C047). All trained from the classification_loss_per_sequence branch. Every row uses the same queries, 4,238 at 30 frames down to 1,914 at 300. -->
-
 === "ConvNeXt-tiny"
 
     | Rank-1 (%) by frame gap                       |    30    |    90    |   150    |   300    |
@@ -264,15 +256,11 @@ How often the right player ranks first on SportsMOT val as the gap between frame
 
     Training FastReID SBS from the `fastreid_mot17_sbs50` checkpoint.
 
-<!-- Source: the gaps are differences of the seed-42 tables above. At 300 frames: ConvNeXt-tiny 69.9 - 63.4 = 6.5, FastReID SBS 68.0 - 61.6 = 6.4, OSNet 67.8 - 63.2 = 4.6. At 30 frames: OSNet 83.9 - 82.2 = 1.7. OSNet from 90 frames: 3.5, 3.2 and 4.6. DanceTrack: card C048, ConvNeXt-tiny seeds 42 and 1, no gap's interval excludes zero (REPORT_2026-11-27.md, "Conclusions, 2026-11-29"). -->
-
 On all three models, the classification loss per sequence helps more at longer gaps, and at 300 frames it ranks the right player first 4.6 to 6.5 points more often. At 30 frames the two losses are close on ConvNeXt-tiny and FastReID SBS. OSNet gives up 1.7 points there, but gains 3.2 to 4.6 from 90 frames on. On DanceTrack, where no person appears in two videos, it made no measurable difference at any gap, so it pays off when the same people appear in several sequences.
 
 ### Tracking
 
 BoT-SORT on the SportsMOT test split, without Re-ID and with ConvNeXt-tiny trained both ways, using the same detections and motion parameters. We tuned each model's Re-ID settings on val with the [trackers tuner](https://trackers.roboflow.com/develop/guides/tune/), then tracked the test split once.
-
-<!-- Source: Codabench SportsMOT test, 2026-11-30, submissions 1075583 (default) and 1075582 (per-sequence loss): reid-release/numbers/sportsmot_test_cnx{default,clps}_bot_t0.1979_g1.0_b580_codabench.json. Encoders are card C046's seed-42 runs (tracking_encoders/sls_{a,c}_s42/best). Tuning: reid-release/numbers/tune/sportsmot_cnx_{default,clps}{,_buffer,_gateoff}. The none row is the SportsMOT none row of the trackers ReID guide's Results (docs/guides/reid.md), tuned BoT-SORT without Re-ID, Codabench submission 926561: HOTA 74.146, IDF1 74.057, MOTA 96.887 (reid-release/numbers/sportsmot_test_submissions_2026-09-14.md). The trackers tracker comparison's tuned BoT-SORT row prints IDF1 74.0; that row predates submission 926561 (it was there by 2026-08-11, trackers v2.6.0) and its raw score isn't in reid-release, so it may be another run. The gains are from raw scores: HOTA 83.730 - 74.146 = 9.584, IDF1 89.415 - 74.057 = 15.358, and per-sequence minus default 1.896 HOTA, 3.115 IDF1, 0.298 MOTA. Write-up: REPORT_2026-11-27.md, "Tracking, 2026-11-30". Val HOTA: 84.34 (default) and 84.64 (per-sequence loss) with thresholds tuned at buffer 30, 88.78 and 89.70 at proximity 1.0 and buffer 580 (same report). -->
 
 | Re-ID model                                                  |   HOTA   |   IDF1   |   MOTA   |
 | :----------------------------------------------------------- | :------: | :------: | :------: |

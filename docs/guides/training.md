@@ -124,8 +124,6 @@ With `val_data`, `train` scores the model with `evaluate` before training and af
 
 Each epoch prints one line with its learning rate, losses and validation scores, after a line with the scores before training, and the run ends with the epoch it saved to `best/`:
 
-<!-- Source: reid-release/tutorials/executed/tut-market/how-to-train-reid-model.ipynb, the Market-1501 tutorial run (OSNet x1.0 from osnet_x1_0_msmt17_combineall, train's defaults, 40 epochs, Colab), printed lines verbatim. -->
-
 ```text
 before training  val/map 76.45  val/rank1 98.00  val/rank5 98.00  val/rank10 99.00  val/minp 33.07
 epoch 1/40  lr 6.0e-05  train/loss 6.73  train/classification_loss 6.41  train/embedding_loss 0.31  val/map 78.10  val/rank1 96.00  val/rank5 99.00  val/rank10 99.00  val/minp 34.48
