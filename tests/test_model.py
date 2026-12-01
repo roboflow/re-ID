@@ -28,6 +28,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 import supervision as sv
+import timm
 import torch
 import torch.nn as nn
 from PIL import Image
@@ -705,6 +706,35 @@ class TestRoundTrip:
         embs_a = model_a.extract_embeddings(dets, frame)
         embs_b = model_b.extract_embeddings(dets, frame)
         np.testing.assert_allclose(embs_a, embs_b, atol=1e-5)
+
+    def test_timm_name_loads_pretrained_weights_and_its_folder_reloads_alone(self, tmp_path, monkeypatch) -> None:
+        create_model = timm.create_model
+
+        # Stand in for timm's download of the pretrained weights with weights of ones
+        def create_model_with_ones(name: str, pretrained: bool = False, **kwargs: Any) -> nn.Module:
+            model = create_model(name, pretrained=False, **kwargs)
+            if pretrained:
+                for value in model.state_dict().values():
+                    value.fill_(1)
+            return model
+
+        monkeypatch.setattr(timm, "create_model", create_model_with_ones)
+        model = ReIDModel.from_pretrained("timm:resnet18", device="cpu")
+        loaded_ones = all(torch.all(value == 1) for value in model._backbone.state_dict().values())
+        # Stand in for training, so the folder holds weights that differ from the pretrained ones
+        with torch.no_grad():
+            model._backbone.conv1.weight.fill_(2)
+        model.save(str(tmp_path))
+        reloaded = ReIDModel.from_pretrained(str(tmp_path), device="cpu")
+
+        assert loaded_ones
+        assert json.loads((tmp_path / "reid_config.json").read_text())["architecture"] == "timm:resnet18"
+        for name, value in model._backbone.state_dict().items():
+            assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
+
+    def test_timm_name_with_an_architecture_raises(self) -> None:
+        with pytest.raises(ValueError, match="already names the architecture"):
+            ReIDModel.from_pretrained("timm:resnet18", architecture="osnet_x1_0", device="cpu")
 
 
 @pytest.mark.slow
