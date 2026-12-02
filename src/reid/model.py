@@ -196,9 +196,12 @@ class ReIDModel:
 
         ``source`` may be a curated alias, ``hf://`` repo or file, an ``http(s)://`` file or folder URL, or a local path
         or directory with ``reid_config.json``. A bare ``.pth`` / ``.safetensors`` file requires ``architecture``.
+        ``timm:<name>``, such as ``"timm:convnext_tiny"``, loads the weights timm provides for that model as a starting
+        point for training. The folders it saves record ``timm:<name>`` as their architecture, next to the trained
+        weights, so they load back with ``from_pretrained``.
 
         Args:
-            source: Model source (alias, Hub URL, file or folder URL, or local path).
+            source: Model source (alias, ``timm:<name>``, Hub URL, file or folder URL, or local path).
             architecture: Backbone override; required for bare weight files, and
                 must be the architecture the weights were trained with.
             preprocessing: Preprocessing override.
@@ -208,10 +211,21 @@ class ReIDModel:
             Loaded model with the backbone on ``device``.
 
         Raises:
-            ValueError: If a bare weights file is given without ``architecture``, or the weights cover less of the
-                architecture than required: all of it for a pretrained name or saved model, half for a bare weights
-                file.
+            ValueError: If a bare weights file is given without ``architecture``, ``architecture`` is given with a
+                ``timm:<name>`` source, or the weights cover less of the architecture than required: all of it for a
+                pretrained name or saved model, half for a bare weights file.
+            RuntimeError: If timm has no model or no pretrained weights for a ``timm:<name>`` source.
         """
+        # A timm name builds the model with timm's pretrained weights, and the model keeps the name to save under
+        if source.startswith("timm:"):
+            if architecture is not None:
+                raise ValueError(f"{source!r} already names the architecture, so drop architecture={architecture!r}.")
+            if preprocessing is None:
+                preprocessing = default_preprocessing_for_architecture(source)
+            model = cls(build_architecture(source, pretrained=True), preprocessing=preprocessing, device=device)
+            model._architecture = source
+            return model
+
         # Resolve the load recipe (architecture, weights, preprocessing, domain
         # warning, and strictness) in one place.
         plan = resolve_load_plan(source, architecture, preprocessing)
