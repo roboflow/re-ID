@@ -45,6 +45,18 @@ _PIL_RESAMPLE = {
 }
 
 
+def _resize_channels(image: PILImage.Image, size: tuple[int, int], resample: PILImage.Resampling) -> PILImage.Image:
+    """Resize to ``(width, height)`` with every channel independent.
+
+    Pillow treats the last channel of 2- and 4-channel images as transparency and
+    scales the other channels by it. In a crop that channel is data, so these
+    images are resized one channel at a time.
+    """
+    if image.mode not in ("LA", "RGBA"):
+        return image.resize(size, resample)
+    return PILImage.merge(image.mode, [channel.resize(size, resample) for channel in image.split()])
+
+
 @dataclass(frozen=True)
 class ReIDPreprocessing:
     """Crop resize and colour/tensor conversion for backbone input.
@@ -52,18 +64,21 @@ class ReIDPreprocessing:
     Preprocessing does not own embedding L2 normalisation: ``extract_*`` always
     returns raw embeddings and cosine similarity is normalised at distance time
     (see ``reid.distance_matrix``).
+
+    ``to_rgb=True`` requires a 3-value ``mean``. ``std`` has one value or as
+    many as ``mean``.
     """
 
     input_size: tuple[int, int] = REID_INPUT_SIZE
-    mean: tuple[float, float, float] = IMAGENET_MEAN
-    std: tuple[float, float, float] = IMAGENET_STD
+    mean: tuple[float, ...] = IMAGENET_MEAN
+    std: tuple[float, ...] = IMAGENET_STD
     interpolation: Interpolation = Interpolation.BILINEAR
     to_rgb: bool = True
     resize_mode: ResizeMode = "stretch"
     pad_value: int = LETTERBOX_PAD_VALUE
 
     def __post_init__(self) -> None:
-        """Normalize interpolation and reject unknown ``resize_mode`` values."""
+        """Normalize interpolation and reject invalid ``resize_mode``, ``to_rgb`` and ``std`` settings."""
         try:
             interpolation = Interpolation(self.interpolation)
         except ValueError as error:
@@ -74,10 +89,20 @@ class ReIDPreprocessing:
         if self.resize_mode not in ("stretch", "letterbox"):
             raise ValueError(f"Unknown resize_mode {self.resize_mode!r}. Choose from: ['letterbox', 'stretch'].")
 
+        if self.to_rgb and len(self.mean) != 3:
+            raise ValueError(
+                f"to_rgb=True swaps BGR to RGB and needs 3 mean values, got {len(self.mean)}. "
+                "For a 3-channel model, give one mean and std value per channel, e.g. mean=(0.5, 0.5, 0.5). "
+                "For a model that is not 3-channel, set to_rgb=False."
+            )
+
+        if len(self.std) not in (1, len(self.mean)):
+            raise ValueError(f"std must have 1 value or as many as mean ({len(self.mean)}), got {len(self.std)}.")
+
     def describe(self) -> str:
         """Human-readable one-line summary."""
         h, w = self.input_size
-        colour = "BGR→RGB" if self.to_rgb else "RGB (no swap)"
+        colour = "BGR→RGB" if self.to_rgb else "no channel swap"
         return (
             f"ReIDPreprocessing(resize={h}x{w} [{self.resize_mode}, {self.interpolation.value}], "
             f"{colour}, mean={self.mean}, std={self.std})"
@@ -108,9 +133,9 @@ class ReIDPreprocessing:
             new_h = max(round(image.height * scale), 1)
             fill = self.pad_value if len(image.getbands()) == 1 else (self.pad_value,) * len(image.getbands())
             canvas = PILImage.new(image.mode, (target_w, target_h), fill)
-            canvas.paste(image.resize((new_w, new_h), resample), (0, 0))
+            canvas.paste(_resize_channels(image, (new_w, new_h), resample), (0, 0))
             return canvas
-        return image.resize((target_w, target_h), resample)
+        return _resize_channels(image, (target_w, target_h), resample)
 
     def build_crop_transform(self) -> Compose:
         """Full crop pipeline for an RGB PIL image: resize, then tensor normalisation."""

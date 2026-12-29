@@ -58,14 +58,16 @@ model = ReIDModel.from_pretrained("osnet_x1_0_msmt17_combineall", preprocessing=
 
 `model.save` writes the same fields to `reid_config.json`, as an object under `"preprocessing"`. Its fields:
 
-| Field           | Meaning                                                                               | Typical                                   |
-| :-------------- | :------------------------------------------------------------------------------------ | :---------------------------------------- |
-| `input_size`    | Image height and width                                                                | OSNet `(256, 128)`; FastReID `(384, 128)` |
-| `resize_mode`   | `stretch` or `letterbox`                                                              | `stretch`                                 |
-| `interpolation` | Image resizing method                                                                 | `bilinear`                                |
-| `to_rgb`        | Swap BGR to RGB for crops cut from video frames; crops read from disk are already RGB | `True`                                    |
-| `mean` / `std`  | Per-channel normalization                                                             | ImageNet values                           |
-| `pad_value`     | Padding pixel value for `letterbox`                                                   | `114`                                     |
+| Field           | Meaning                                                                                                          | Typical                                   |
+| :-------------- | :--------------------------------------------------------------------------------------------------------------- | :---------------------------------------- |
+| `input_size`    | Image height and width                                                                                           | OSNet `(256, 128)`; FastReID `(384, 128)` |
+| `resize_mode`   | `stretch` or `letterbox`                                                                                         | `stretch`                                 |
+| `interpolation` | Image resizing method                                                                                            | `bilinear`                                |
+| `to_rgb`        | Swap BGR to RGB for crops cut from video frames; crops read from disk are already RGB. Requires a 3-value `mean` | `True`                                    |
+| `mean` / `std`  | Per-channel normalization values; `std` may also be a single value                                               | ImageNet values                           |
+| `pad_value`     | Padding pixel value for `letterbox`                                                                              | `114`                                     |
+
+`extract_embeddings` checks that the frame has one channel per `mean` value. `extract_embeddings_from_paths` and `evaluate` always load crops as three-channel RGB, even with `to_rgb=False`. Use a model that accepts three channels for these methods.
 
 `extract_embeddings` returns raw embedding vectors; evaluation normalizes them when it computes cosine distance.
 
