@@ -126,9 +126,15 @@ class TestReIDPreprocessing:
         with pytest.raises(ValueError, match="resize_mode"):
             ReIDPreprocessing(resize_mode="crop")  # type: ignore[arg-type]
 
-    def test_to_rgb_requires_three_channel_mean(self) -> None:
+    @pytest.mark.parametrize("mean", [(0.5,), (0.5,) * 4], ids=["one_value_mean", "four_value_mean"])
+    def test_to_rgb_requires_three_channel_mean(self, mean: tuple[float, ...]) -> None:
         with pytest.raises(ValueError, match="per channel"):
-            ReIDPreprocessing(mean=(0.5,), std=(0.5,))
+            ReIDPreprocessing(mean=mean, std=(0.5,))
+
+    def test_from_dict_rejects_one_value_mean_with_to_rgb(self) -> None:
+        """A saved config with a one-value mean and ``to_rgb`` on fails to load with the same error."""
+        with pytest.raises(ValueError, match="per channel"):
+            ReIDPreprocessing.from_dict({"mean": [0.5], "std": [0.5], "to_rgb": True})
 
     @pytest.mark.parametrize(
         ("std", "expectation"),
@@ -648,12 +654,23 @@ class TestExtractContract:
         with pytest.raises(ValueError, match="batch_size"):
             model.extract_embeddings(dets, frame, batch_size=0)
 
-    def test_extract_embeddings_rejects_channel_mismatch(self) -> None:
+    @pytest.mark.parametrize(
+        ("frame_shape", "preprocessing", "channels", "expected"),
+        [
+            ((64, 64), ReIDPreprocessing(), 1, 3),
+            ((64, 64, 4), ReIDPreprocessing(), 4, 3),
+            ((64, 64, 3), ReIDPreprocessing(mean=(0.5,), std=(0.5,), to_rgb=False), 3, 1),
+        ],
+        ids=["grayscale_on_three_channel_model", "bgra_on_three_channel_model", "bgr_on_one_channel_model"],
+    )
+    def test_extract_embeddings_rejects_channel_mismatch(
+        self, frame_shape: tuple[int, ...], preprocessing: ReIDPreprocessing, channels: int, expected: int
+    ) -> None:
         """A frame whose channel count differs from the preprocessing mean fails with a clear error."""
-        model = self._tiny_model(ReIDPreprocessing())
-        frame = np.zeros((64, 64), dtype=np.uint8)
+        model = self._tiny_model(preprocessing)
+        frame = np.zeros(frame_shape, dtype=np.uint8)
         dets = sv.Detections(xyxy=np.array([[0, 0, 32, 32]], dtype=np.float32))
-        with pytest.raises(ValueError, match="channel"):
+        with pytest.raises(ValueError, match=rf"frame has {channels} channel\(s\).*expects {expected}\."):
             model.extract_embeddings(dets, frame)
 
     @pytest.mark.parametrize("frame_shape", [(64,), (1, 64, 3, 3)], ids=["1d", "4d"])
@@ -674,9 +691,12 @@ class TestExtractContract:
         """Models whose preprocessing is not 3-channel accept frames with a matching channel count."""
         preprocessing = ReIDPreprocessing(mean=(0.5,) * channels, std=(0.5,) * channels, to_rgb=False)
         model = self._tiny_model(preprocessing)
+        seen_channels: list[int] = []
+        model._backbone.register_forward_pre_hook(lambda _module, args: seen_channels.append(args[0].shape[1]))
         frame = np.zeros(frame_shape, dtype=np.uint8)
         dets = sv.Detections(xyxy=np.array([[0, 0, 32, 32]], dtype=np.float32))
         assert model.extract_embeddings(dets, frame).shape == (1, 16)
+        assert seen_channels == [channels]
 
     def test_frame_and_path_extract_parity(self, tmp_path) -> None:
         """Same crop via a frame box vs. an on-disk file yields identical embeddings."""
