@@ -8,12 +8,17 @@
 
 from __future__ import annotations
 
+import warnings
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 from deprecate import deprecated, void
 
 from reid.data.splits import ReIDSplit
+
+# pydeprecate warns with FutureWarning unless told otherwise
+_warn_deprecated = partial(warnings.warn, category=DeprecationWarning)
 
 # --------------------------------------------------------------------------- #
 # MSMT17
@@ -151,6 +156,7 @@ def load_msmt17_val(root: str | Path) -> ReIDSplit:
     target=load_msmt17_test,
     deprecated_in="0.2.0",
     remove_in="0.5.0",
+    stream=_warn_deprecated,
 )
 def load_msmt17(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the MSMT17 test query and gallery from ``root``.
@@ -262,6 +268,7 @@ def load_market1501_train(root: str | Path) -> ReIDSplit:
     target=load_market1501_test,
     deprecated_in="0.2.0",
     remove_in="0.5.0",
+    stream=_warn_deprecated,
 )
 def load_market1501(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the Market-1501 test query and gallery from ``root``.

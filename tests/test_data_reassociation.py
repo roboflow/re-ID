@@ -247,6 +247,15 @@ def test_junk_crops_of_derived_data_are_still_queries(tmp_path: Path) -> None:
     assert metadata["skipped_absent_positive"] == 1
 
 
+def test_data_with_only_junk_crops_has_no_queries(tmp_path: Path) -> None:
+    """Every crop is junk, so no query has a candidate, although both tracks reappear 30 frames later."""
+    _write_crops(tmp_path, "S", track_ids=(1, 2), frames=(0, 30))
+    data = _with_junk(load_identity_folders(tmp_path), ((1, 0), (1, 30), (2, 0), (2, 30)))
+
+    with pytest.raises(ValueError, match="No re-association queries"):
+        ReassociationProtocol(gap_frames=30).build_query_gallery(data)
+
+
 def test_duplicate_frame_record_rejected(tmp_path: Path) -> None:
     _write_crops(tmp_path, "S", track_ids=(1, 2), frames=(0, 30))
     (tmp_path / "S_1" / "S_000000.png").touch()  # a second crop of track 1 at frame 0

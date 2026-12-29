@@ -206,7 +206,8 @@ def test_deprecated_loader_warns_and_returns_the_new_loaders_splits(
     # pydeprecate warns once per process for each name, so reset its counter in case the name was already called.
     monkeypatch.setattr(old_loader._state, "warned_calls", 0)
 
-    with pytest.warns(FutureWarning, match=re.escape(new_loader.__name__)):
+    message = rf"v0\.2\.0 .*{re.escape(new_loader.__name__)}.* v0\.5\.0"  # deprecated in, replacement, removed in
+    with pytest.warns(DeprecationWarning, match=message):
         old_splits = old_loader(tmp_path)
 
     for old_split, new_split in zip(old_splits, new_loader(tmp_path), strict=True):

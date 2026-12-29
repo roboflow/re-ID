@@ -71,15 +71,25 @@ def test_train_val_split_repeats_partition_with_same_seed() -> None:
     assert other_val.image_paths != val.image_paths
 
 
-def test_train_val_split_skips_junk_images_with_a_warning() -> None:
+@pytest.mark.parametrize(
+    "junk_id",
+    [
+        pytest.param(-1, id="default"),  # marks a bad detection, as in Market-1501
+        pytest.param(99, id="custom"),
+    ],
+)
+def test_train_val_split_skips_junk_images_with_a_warning(junk_id: int) -> None:
+    """Junk images land in neither split, and both splits keep the junk IDs of the data they came from."""
     split = ReIDSplit(
         image_paths=["bad_detection", "a1", "a2", "b1", "b2"],
-        pids=np.array([-1, 1, 1, 2, 2]),  # -1 marks a bad detection, as in Market-1501
+        pids=np.array([junk_id, 1, 1, 2, 2]),
         camids=np.array([0, 0, 1, 0, 1]),
+        gallery_junk_pids=frozenset({junk_id}),
     )
 
-    with pytest.warns(UserWarning, match="Skipping 1 of the 5 images, whose person IDs -1 mark junk"):
+    with pytest.warns(UserWarning, match=f"Skipping 1 of the 5 images, whose person IDs {junk_id} mark junk"):
         train, val = split.train_val_split(num_val_identities=1)
 
     assert "bad_detection" not in train.image_paths + val.image_paths
     assert len(train) + len(val) == 4
+    assert train.gallery_junk_pids == val.gallery_junk_pids == {junk_id}
