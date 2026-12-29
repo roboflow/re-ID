@@ -101,12 +101,19 @@ def test_each_query_is_compared_with_the_people_exactly_gap_frames_later(tmp_pat
 def test_explicit_splits_match_people_by_sequence_and_track(tmp_path: Path) -> None:
     """``load_identity_folders`` numbers each folder's people from 0, so the two folders disagree on track 2's ID."""
     _write_crops(tmp_path / "query", "S", track_ids=(2, 3), frames=(0,))  # loaded as person IDs 0 and 1
+    # Frame-30 crops of the query folder are never candidates, not even track 4, which the gallery lacks.
+    _write_crops(tmp_path / "query", "S", track_ids=(2, 3, 4), frames=(30,))
     _write_crops(tmp_path / "gallery", "S", track_ids=(1, 2, 3), frames=(30,))  # loaded as person IDs 0, 1 and 2
 
-    query, gallery, _, _ = ReassociationProtocol(gap_frames=30).build_query_gallery(
+    query, gallery, mask, metadata = ReassociationProtocol(gap_frames=30).build_query_gallery(
         load_identity_folders(tmp_path / "query"), load_identity_folders(tmp_path / "gallery")
     )
 
+    assert gallery.image_paths == tuple(
+        str(tmp_path / "gallery" / f"S_{track_id}" / "S_000030.jpg") for track_id in (1, 2, 3)
+    )
+    assert mask.tolist() == [[True, True, True], [True, True, True]]
+    assert metadata["source"] == "explicit"
     # Track of each query, mapped to the tracks of the gallery crops that share its person ID.
     correct_matches = {
         _track_and_frame(query_path)[0]: [
@@ -115,6 +122,15 @@ def test_explicit_splits_match_people_by_sequence_and_track(tmp_path: Path) -> N
         for query_path, query_pid in zip(query.image_paths, query.pids)
     }
     assert correct_matches == {2: [2], 3: [3]}
+
+    *_, derived = ReassociationProtocol(gap_frames=30).build_query_gallery(load_identity_folders(tmp_path / "query"))
+    assert derived["source"] == "derived"
+
+
+def test_the_gallery_must_be_a_split(tmp_path: Path) -> None:
+    _write_crops(tmp_path, "S", track_ids=(1, 2), frames=(0,))
+    with pytest.raises(TypeError, match="as the gallery, got str"):
+        ReassociationProtocol().build_query_gallery(load_identity_folders(tmp_path), str(tmp_path))
 
 
 def test_mrr_gives_partial_credit_to_matches_below_rank_1(tmp_path: Path) -> None:

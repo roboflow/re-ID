@@ -8,30 +8,39 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from reid.data import (
     ReIDSplit,
+    load_market1501,
     load_market1501_test,
     load_market1501_train,
+    load_msmt17,
     load_msmt17_test,
     load_msmt17_train,
     load_msmt17_val,
 )
 
 
-def test_market1501_reads_person_ids_from_file_names(tmp_path: Path) -> None:
-    query_dir = tmp_path / "query"
-    gallery_dir = tmp_path / "bounding_box_test"
+def _write_market1501(root: Path) -> None:
+    """Write one Market-1501 query image and two test gallery images, one of them a distractor."""
+    query_dir = root / "query"
+    gallery_dir = root / "bounding_box_test"
     query_dir.mkdir()
     gallery_dir.mkdir()
     # The loaders read identities and cameras from file names only, so placeholder bytes are enough.
     (query_dir / "0001_c1s1_001051_00.jpg").write_bytes(b"jpeg")
     (gallery_dir / "0000_c1s1_000151_01.jpg").write_bytes(b"jpeg")
     (gallery_dir / "0002_c2s1_000851_01.jpg").write_bytes(b"jpeg")
+
+
+def test_market1501_reads_person_ids_from_file_names(tmp_path: Path) -> None:
+    _write_market1501(tmp_path)
 
     query, gallery = load_market1501_test(tmp_path)
     assert len(query) == 1
@@ -139,3 +148,57 @@ def test_msmt17_rejects_a_list_that_names_no_images(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="list_train.txt lists no images"):
         load_msmt17_train(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "loader, root, folder, message, missing",
+    [
+        (load_msmt17_test, "missing", None, "MSMT17 root not found", "missing"),
+        (load_msmt17_train, ".", None, "MSMT17 sub-directory not found", "train"),
+        (load_msmt17_val, ".", "train", "MSMT17 list file not found", "list_val.txt"),
+        (load_market1501_test, "missing", None, "Market-1501 root not found", "missing"),
+        (load_market1501_train, ".", None, "Market-1501 sub-directory not found", "bounding_box_train"),
+    ],
+    ids=["msmt17-root", "msmt17-folder", "msmt17-list", "market1501-root", "market1501-folder"],
+)
+def test_loaders_name_the_missing_path(
+    tmp_path: Path,
+    loader: Callable[[Path], object],
+    root: str,
+    folder: str | None,
+    message: str,
+    missing: str,
+) -> None:
+    if folder is not None:
+        (tmp_path / folder).mkdir()
+
+    with pytest.raises(FileNotFoundError, match=rf"{message}: {re.escape(str(tmp_path / missing))}$"):
+        loader(tmp_path / root)
+
+
+@pytest.mark.parametrize(
+    "old_loader, new_loader, write_dataset",
+    [
+        (load_market1501, load_market1501_test, _write_market1501),
+        (load_msmt17, load_msmt17_test, partial(_write_msmt17, list_line=f"{_MSMT17_IMAGE} 42")),
+    ],
+    ids=["market1501", "msmt17"],
+)
+def test_deprecated_loader_warns_and_returns_the_new_loaders_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_loader: Callable[[Path], tuple[ReIDSplit, ReIDSplit]],
+    new_loader: Callable[[Path], tuple[ReIDSplit, ReIDSplit]],
+    write_dataset: Callable[[Path], None],
+) -> None:
+    write_dataset(tmp_path)
+    # pydeprecate warns once per process for each name, so reset its counter in case the name was already called.
+    monkeypatch.setattr(old_loader._state, "warned_calls", 0)
+
+    with pytest.warns(FutureWarning, match=re.escape(new_loader.__name__)):
+        old_splits = old_loader(tmp_path)
+
+    for old_split, new_split in zip(old_splits, new_loader(tmp_path), strict=True):
+        assert old_split.image_paths == new_split.image_paths
+        assert old_split.pids.tolist() == new_split.pids.tolist()
+        assert old_split.camids.tolist() == new_split.camids.tolist()
