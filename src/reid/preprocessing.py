@@ -52,6 +52,9 @@ class ReIDPreprocessing:
     Preprocessing does not own embedding L2 normalisation: ``extract_*`` always
     returns raw embeddings and cosine similarity is normalised at distance time
     (see ``reid.distance_matrix``).
+
+    ``to_rgb=True`` requires a 3-value ``mean``. ``std`` has one value or as
+    many as ``mean``.
     """
 
     input_size: tuple[int, int] = REID_INPUT_SIZE
@@ -87,7 +90,7 @@ class ReIDPreprocessing:
     def describe(self) -> str:
         """Human-readable one-line summary."""
         h, w = self.input_size
-        colour = "BGR→RGB" if self.to_rgb else "RGB (no swap)"
+        colour = "BGR→RGB" if self.to_rgb else "no channel swap"
         return (
             f"ReIDPreprocessing(resize={h}x{w} [{self.resize_mode}, {self.interpolation.value}], "
             f"{colour}, mean={self.mean}, std={self.std})"

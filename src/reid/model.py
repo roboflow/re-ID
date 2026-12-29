@@ -81,7 +81,8 @@ class ReIDModel:
 
     Args:
         architecture: Registered architecture name (see ``list_architectures``), ``timm:<name>``, or a pre-built
-            ``nn.Module`` (``(B, 3, H, W)`` → ``(B, D)`` in eval). ``save`` needs a name.
+            ``nn.Module`` (``(B, C, H, W)`` → ``(B, D)`` in eval, where ``C`` is ``len(preprocessing.mean)`` for video
+            frames and 3 for crops read from disk). ``save`` needs a name.
         preprocessing: Crop and embedding preprocessing. Defaults to the architecture's own preprocessing.
         device: Compute device (``"auto"`` picks the best available).
     """
