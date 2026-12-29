@@ -63,7 +63,7 @@ class ReIDPreprocessing:
     pad_value: int = LETTERBOX_PAD_VALUE
 
     def __post_init__(self) -> None:
-        """Normalize interpolation and reject invalid ``resize_mode`` and ``to_rgb`` settings."""
+        """Normalize interpolation and reject invalid ``resize_mode``, ``to_rgb`` and ``std`` settings."""
         try:
             interpolation = Interpolation(self.interpolation)
         except ValueError as error:
@@ -76,9 +76,13 @@ class ReIDPreprocessing:
 
         if self.to_rgb and len(self.mean) != 3:
             raise ValueError(
-                f"to_rgb=True swaps BGR to RGB and needs a 3-channel mean, got {len(self.mean)} values. "
-                "Set to_rgb=False for models that are not 3-channel."
+                f"to_rgb=True swaps BGR to RGB and needs 3 mean values, got {len(self.mean)}. "
+                "For a 3-channel model, give one mean and std value per channel, e.g. mean=(0.5, 0.5, 0.5). "
+                "For a model that is not 3-channel, set to_rgb=False."
             )
+
+        if len(self.std) not in (1, len(self.mean)):
+            raise ValueError(f"std must have 1 value or as many as mean ({len(self.mean)}), got {len(self.std)}.")
 
     def describe(self) -> str:
         """Human-readable one-line summary."""

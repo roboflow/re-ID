@@ -22,6 +22,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, cast
 
@@ -126,8 +127,19 @@ class TestReIDPreprocessing:
             ReIDPreprocessing(resize_mode="crop")  # type: ignore[arg-type]
 
     def test_to_rgb_requires_three_channel_mean(self) -> None:
-        with pytest.raises(ValueError, match="to_rgb"):
+        with pytest.raises(ValueError, match="per channel"):
             ReIDPreprocessing(mean=(0.5,), std=(0.5,))
+
+    @pytest.mark.parametrize(
+        ("std", "expectation"),
+        [((0.5, 0.5), pytest.raises(ValueError, match="std must have")), ((0.5,), nullcontext())],
+        ids=["mismatched", "one_value"],
+    )
+    def test_std_has_one_value_or_as_many_as_mean(
+        self, std: tuple[float, ...], expectation: AbstractContextManager[Any]
+    ) -> None:
+        with expectation:
+            ReIDPreprocessing(mean=(0.5, 0.5, 0.5), std=std)
 
     def test_prepare_crop_array_swaps_bgr_frames_only(self) -> None:
         bgr = np.array([[[255, 0, 0]]], dtype=np.uint8)  # blue in BGR
@@ -642,6 +654,15 @@ class TestExtractContract:
         frame = np.zeros((64, 64), dtype=np.uint8)
         dets = sv.Detections(xyxy=np.array([[0, 0, 32, 32]], dtype=np.float32))
         with pytest.raises(ValueError, match="channel"):
+            model.extract_embeddings(dets, frame)
+
+    @pytest.mark.parametrize("frame_shape", [(64,), (1, 64, 3, 3)], ids=["1d", "4d"])
+    def test_extract_embeddings_rejects_bad_frame_rank(self, frame_shape: tuple[int, ...]) -> None:
+        """A frame that is neither HxW nor HxWxC fails with a clear error."""
+        model = self._tiny_model(ReIDPreprocessing())
+        frame = np.zeros(frame_shape, dtype=np.uint8)
+        dets = sv.Detections(xyxy=np.array([[0, 0, 32, 32]], dtype=np.float32))
+        with pytest.raises(ValueError, match="frame must be HxW"):
             model.extract_embeddings(dets, frame)
 
     @pytest.mark.parametrize(
