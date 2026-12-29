@@ -25,7 +25,7 @@ from reid import ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
 from reid.architectures import build_architecture
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE
 
-from .crop_images import write_identity_crops
+from .crop_images import write_identity_crops, write_mot_crop
 
 
 def _osnet() -> ReIDModel:
@@ -55,6 +55,16 @@ def _missing_crops(pids: list[int]) -> ReIDSplit:
         image_paths=[f"missing/{index}.jpg" for index in range(len(pids))],
         pids=np.array(pids),
         camids=np.zeros(len(pids), dtype=int),
+    )
+
+
+def _missing_mot_crops(pids_by_sequence: dict[str, list[int]]) -> ReIDSplit:
+    """A split whose images don't exist, one per person ID and sequence, named as ``generate_mot_patches`` does."""
+    people = [(sequence, pid) for sequence, pids in pids_by_sequence.items() for pid in pids]
+    return ReIDSplit(
+        image_paths=[f"missing/{sequence}_{pid}/{sequence}_000000.jpg" for sequence, pid in people],
+        pids=np.array([pid for _, pid in people]),
+        camids=np.zeros(len(people), dtype=int),
     )
 
 
@@ -176,6 +186,14 @@ class TestTraining:
 
         # StepLR starts at lr in the first epoch after the warmup, then halves it after every epoch
         assert [row["lr"] for row in history] == pytest.approx(expected_lr)
+
+    def test_lr_is_the_seventh_positional_argument(self, crops: ReIDSplit) -> None:
+        # output_dir, epochs, steps_per_epoch, identities_per_batch and crops_per_identity come before lr
+        history = _small_module().train(
+            crops, None, 1, 1, 2, 2, 0.5, warmup_epochs=0, freeze_backbone_epochs=0, verbose=False
+        )
+
+        assert history[0]["lr"] == 0.5
 
     def test_warns_when_the_warmup_is_longer_than_the_run(self, crops: ReIDSplit) -> None:
         with pytest.warns(UserWarning, match="the learning rate never reaches lr"):
@@ -325,6 +343,26 @@ class TestOutputDir:
             "num_crops": 16,
         }
 
+    def test_training_config_leaves_out_the_crops_of_a_single_identity_sequence(self, tmp_path: Path) -> None:
+        # The folder of the person alone in sequence a sorts first, so that person has ID 0 and the kept ones 1 and 2
+        for sequence, track_id in [("a", 1), ("b", 2), ("b", 3)]:
+            for frame in range(4):
+                write_mot_crop(tmp_path / "crops", sequence, track_id, frame)
+
+        with pytest.warns(UserWarning, match="Sequences with a single identity will be left out.*: a."):
+            _train(
+                _small_module(),
+                load_identity_folders(tmp_path / "crops"),
+                sample_per_sequence=True,
+                steps_per_epoch=None,
+                output_dir=tmp_path / "out",
+            )
+
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text())
+        assert config["num_identities"] == 2
+        assert config["num_crops"] == 8
+        assert config["steps_per_epoch"] == 2  # one pass over 8 crops in batches of 2 identities x 2 crops
+
     @pytest.mark.parametrize("earlier_file", ["last/weights.safetensors", "metrics.csv"])
     def test_rejects_an_output_dir_holding_another_run(
         self, crops: ReIDSplit, tmp_path: Path, earlier_file: str
@@ -375,6 +413,12 @@ class TestInputGuards:
         with pytest.raises(ValueError, match="identities_per_batch=4 needs at least 4 identities.*got 3"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1, 2, 2]), identities_per_batch=4)
 
+    def test_sample_per_sequence_accepts_fewer_identities_than_identities_per_batch(self) -> None:
+        crops = _missing_mot_crops({"a": [0, 1, 2, 3]})
+
+        with pytest.raises(FileNotFoundError, match="missing/"):  # it gets past the checks and fails loading a crop
+            _train(_small_module(), crops, sample_per_sequence=True, identities_per_batch=8)  # 8 is train's default
+
     @pytest.mark.parametrize("argument", ["identities_per_batch", "crops_per_identity"])
     def test_batches_need_two_identities_and_two_crops_each(self, argument: str) -> None:
         with pytest.raises(ValueError, match=f"{argument} must be an integer of at least 2"):
@@ -411,4 +455,10 @@ class TestInputGuards:
         )
 
         with pytest.raises(ValueError, match="needs a sequence with at least 2 identities"):
+            _train(_osnet(), crops, sample_per_sequence=True)
+
+    def test_rejects_sample_per_sequence_when_two_sequences_share_a_person_id(self) -> None:
+        crops = _missing_mot_crops({"a": [7, 12], "b": [7]})  # such as raw MOT track IDs, which restart per sequence
+
+        with pytest.raises(ValueError, match="person ID 7 has crops in both a and b"):  # not 0, its label in training
             _train(_osnet(), crops, sample_per_sequence=True)
