@@ -147,6 +147,15 @@ class TestReIDPreprocessing:
         with expectation:
             ReIDPreprocessing(mean=(0.5, 0.5, 0.5), std=std)
 
+    @pytest.mark.parametrize("resize_mode", ["stretch", "letterbox"])
+    @pytest.mark.parametrize("pixel", [(200, 0), (200, 100, 50, 0)], ids=["two_channel", "four_channel"])
+    def test_resize_keeps_channels_independent(self, pixel: tuple[int, ...], resize_mode: str) -> None:
+        """The last channel is data, not transparency: a zero there must not blank the other channels."""
+        crop = Image.fromarray(np.full((64, 64, len(pixel)), pixel, dtype=np.uint8))
+        p = ReIDPreprocessing(input_size=(32, 32), resize_mode=resize_mode)  # type: ignore[arg-type]
+        out = np.asarray(p.resize_image(crop))
+        np.testing.assert_array_equal(out, np.full((32, 32, len(pixel)), pixel, dtype=np.uint8))
+
     def test_prepare_crop_array_swaps_bgr_frames_only(self) -> None:
         bgr = np.array([[[255, 0, 0]]], dtype=np.uint8)  # blue in BGR
         p = ReIDPreprocessing(to_rgb=True)

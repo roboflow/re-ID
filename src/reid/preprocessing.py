@@ -45,6 +45,18 @@ _PIL_RESAMPLE = {
 }
 
 
+def _resize_channels(image: PILImage.Image, size: tuple[int, int], resample: PILImage.Resampling) -> PILImage.Image:
+    """Resize to ``(width, height)`` with every channel independent.
+
+    Pillow treats the last channel of 2- and 4-channel images as transparency and
+    scales the other channels by it. In a crop that channel is data, so these
+    images are resized one channel at a time.
+    """
+    if image.mode not in ("LA", "RGBA"):
+        return image.resize(size, resample)
+    return PILImage.merge(image.mode, [channel.resize(size, resample) for channel in image.split()])
+
+
 @dataclass(frozen=True)
 class ReIDPreprocessing:
     """Crop resize and colour/tensor conversion for backbone input.
@@ -121,9 +133,9 @@ class ReIDPreprocessing:
             new_h = max(round(image.height * scale), 1)
             fill = self.pad_value if len(image.getbands()) == 1 else (self.pad_value,) * len(image.getbands())
             canvas = PILImage.new(image.mode, (target_w, target_h), fill)
-            canvas.paste(image.resize((new_w, new_h), resample), (0, 0))
+            canvas.paste(_resize_channels(image, (new_w, new_h), resample), (0, 0))
             return canvas
-        return image.resize((target_w, target_h), resample)
+        return _resize_channels(image, (target_w, target_h), resample)
 
     def build_crop_transform(self) -> Compose:
         """Full crop pipeline for an RGB PIL image: resize, then tensor normalisation."""
