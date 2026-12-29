@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📚 Documentation
+    url: https://reid.roboflow.com/
+    about: Guides for loading and evaluating models, and the API reference
+  - name: 💬 Ask a question on Discord
+    url: https://discord.gg/GbfgXGJ8Bk
+    about: Get help from the Roboflow community
+  - name: 🎯 Tracking problems
+    url: https://github.com/roboflow/trackers/issues
+    about: Report problems with trackers that use reid, such as BoT-SORT, in Roboflow Trackers
+  - name: 🔒 Report a vulnerability
+    url: https://github.com/roboflow/re-ID/blob/main/.github/SECURITY.md
+    about: Report security problems privately, not in a public issue
