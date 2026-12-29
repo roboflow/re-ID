@@ -54,9 +54,12 @@ class EvaluationProtocol(ABC):
             data: Images to evaluate. The protocol splits them into query and
                 gallery images; when ``gallery`` is provided, they are the query
                 images.
-            gallery: Gallery images for the queries in ``data``. When provided,
-                both splits are used as given; re-association builds its own
-                gallery and rejects one.
+            gallery: Gallery images for the queries in ``data``. Retrieval ranks
+                each query against all of them. Re-association ranks each query
+                against the gallery crops of the same sequence ``gap_frames``
+                later, and takes queries only from the crops in ``data`` at frames
+                divisible by ``query_stride``; ``query_stride=1`` uses every crop as a
+                query.
 
         Returns:
             ``(query, gallery, candidate_mask, metadata)``. ``candidate_mask``
@@ -168,7 +171,14 @@ class ReassociationProtocol(EvaluationProtocol):
     """Rank same-sequence candidates at a fixed frame gap after each query.
 
     Queries use frames divisible by ``query_stride`` and need a future positive
-    among at least two candidates; other queries are skipped.
+    among at least two candidates; other queries are skipped. Result metadata
+    counts the crops at other frames in ``num_off_stride_crops``, which
+    ``num_skipped_queries`` does not include.
+
+    With an explicit gallery, queries come from ``data`` and their candidates
+    from ``gallery``. Gallery images whose person ID is in the
+    ``gallery_junk_pids`` of the split they come from are skipped as junk, so
+    they are never candidates.
 
     Args:
         gap_frames: Frames between a query and its candidates.
@@ -192,15 +202,18 @@ class ReassociationProtocol(EvaluationProtocol):
         data: ReIDSplit,
         gallery: ReIDSplit | None = None,
     ) -> tuple[ReIDSplit, ReIDSplit, np.ndarray | None, dict]:
-        if gallery is not None:
-            raise ValueError("ReassociationProtocol constructs its own gallery; gallery must be omitted.")
         if not isinstance(data, ReIDSplit):
             raise TypeError(
-                f"Re-association needs a ReIDSplit of MOT crops, got {type(data).__name__}; "
-                "load the crops with reid.load_identity_folders."
+                f"Re-association needs a ReIDSplit of MOT crops, got {type(data).__name__}. "
+                "Load the crops with reid.load_identity_folders."
+            )
+        if gallery is not None and not isinstance(gallery, ReIDSplit):
+            raise TypeError(
+                f"Re-association needs a ReIDSplit of MOT crops as the gallery, got {type(gallery).__name__}. "
+                "Load the crops with reid.load_identity_folders."
             )
         query, gallery_split, mask, counts = _build_reassociation_candidates(
-            data, gap_frames=self.gap_frames, query_stride=self.query_stride
+            data, gallery, gap_frames=self.gap_frames, query_stride=self.query_stride
         )
         skipped = (
             counts["skipped_missing_future"]
@@ -209,6 +222,7 @@ class ReassociationProtocol(EvaluationProtocol):
         )
         metadata = {
             "protocol": self.name,
+            "source": "derived" if gallery is None else "explicit",
             "parameters": {"gap_frames": self.gap_frames, "query_stride": self.query_stride},
             "distance": self.distance,
             "num_skipped_queries": skipped,
