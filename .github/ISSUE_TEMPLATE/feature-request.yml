@@ -1,0 +1,50 @@
+name: 🤩 Feature Request
+description: Suggest a feature, a pretrained model, an architecture or a dataset loader
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: checkboxes
+    attributes:
+      label: Search before asking
+      options:
+        - label: I searched the [issues](https://github.com/roboflow/re-ID/issues?q=is%3Aissue) and found no similar request.
+          required: true
+
+  - type: dropdown
+    attributes:
+      label: Kind of request
+      options:
+        - Feature or improvement
+        - Pretrained model or architecture
+        - Dataset loader or evaluation protocol
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Description
+      description: What would you like, what problem does it solve, and who would use it?
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Example usage
+      description: How would you like to call it?
+      render: python
+    validations:
+      required: false
+
+  - type: textarea
+    attributes:
+      label: Model or dataset details
+      description: For a model or dataset, link the paper, code and files, and give the training data, published scores, and the license or terms.
+    validations:
+      required: false
+
+  - type: checkboxes
+    attributes:
+      label: Are you willing to submit a PR?
+      options:
+        - label: Yes, I'd like to help by submitting a PR.

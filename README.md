@@ -119,6 +119,10 @@ For crops cut from video, `ReassociationProtocol` asks whether the model recogni
 | [Evaluate a model](docs/guides/evaluation.md)   | Score a model on Market-1501, your own identity folders, or crops cut from video                               |
 | [Understand the metrics](docs/learn/metrics.md) | Read mAP, rank-k, mINP, and MRR, and see why tracking needs re-association                                     |
 
+## Contributing
+
+Bug reports, fixes and ideas are welcome. The [contributing guide](.github/CONTRIBUTING.md) covers the setup, tests and pull requests. Please follow the [code of conduct](.github/CODE_OF_CONDUCT.md), and report security problems [privately](.github/SECURITY.md).
+
 ## Citation
 
 If you use `reid` in academic work, please cite the library:
