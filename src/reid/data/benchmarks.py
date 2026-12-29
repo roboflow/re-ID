@@ -125,6 +125,12 @@ def load_msmt17_val(root: str | Path) -> ReIDSplit:
     on ``load_msmt17_train`` has seen these people, so this split does not test
     it on new people.
 
+    Score it with ``model.evaluate(val, val)``: each image is a query against
+    the whole split with the real camera IDs, and images of the same person
+    from the same camera, the query's own image included, are ignored. People
+    seen by only one camera are not scored. ``model.evaluate(val)`` instead
+    replaces the camera IDs, so same-camera images count as matches.
+
     Args:
         root: Path to the MSMT17 directory.
 
