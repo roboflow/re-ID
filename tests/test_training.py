@@ -108,6 +108,18 @@ class _ConstantLoss(nn.Module):
         return outputs.sum() * 0 + self.value  # tied to the outputs, so train can call backward() on it
 
 
+class _RecordingLoss(_ConstantLoss):
+    """A loss that is always 0 and records which identities each batch holds."""
+
+    def __init__(self) -> None:
+        super().__init__(0.0)
+        self.batches: list[set[int]] = []
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        self.batches.append(set(labels.tolist()))
+        return super().forward(outputs, labels)
+
+
 class TestTraining:
     """The training recipe, and what a run does to the model."""
 
@@ -236,6 +248,29 @@ class TestTraining:
         assert history[0]["train/loss"] == pytest.approx(29.0)  # 2 x 7 + 3 x 5
         assert history[0]["train/classification_loss"] == pytest.approx(7.0)  # each part is logged before its weight
         assert history[0]["train/embedding_loss"] == pytest.approx(5.0)
+
+    def test_sample_per_sequence_builds_each_batch_from_one_sequence(self, tmp_path: Path) -> None:
+        for sequence, track_id in [("a", 1), ("a", 2), ("b", 3), ("b", 4)]:  # labels 0 and 1 in a, 2 and 3 in b
+            for frame in range(2):
+                write_mot_crop(tmp_path / "crops", sequence, track_id, frame)
+        loss = _RecordingLoss()
+
+        # A batch has room for all 4 identities, so one that mixed sequences would hold every label
+        _train(
+            _small_module(),
+            load_identity_folders(tmp_path / "crops"),
+            sample_per_sequence=True,
+            identities_per_batch=4,
+            steps_per_epoch=4,
+            embedding_loss=loss,
+            output_dir=tmp_path / "out",
+        )
+
+        assert len(loss.batches) == 4
+        for batch in loss.batches:
+            assert batch in ({0, 1}, {2, 3})
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text())
+        assert config["sample_per_sequence"] is True
 
     def test_prints_one_line_per_epoch(self, crops: ReIDSplit, capsys: pytest.CaptureFixture[str]) -> None:
         _train(_small_module(), crops, epochs=2, lr=1e-3, verbose=True)
