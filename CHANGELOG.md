@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### 🚀 Added
+
+- **Benchmark train and validation loaders.** `load_market1501_train`, `load_msmt17_train` and `load_msmt17_val` each return one `ReIDSplit`; Market-1501 has no validation split of its own. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Split by person.** `ReIDSplit.train_val_split(num_val_identities, seed=0)` divides a split into training and validation splits that share no person. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Explicit re-association gallery.** `ReIDModel.evaluate(data, gallery, protocol=ReassociationProtocol())` takes queries from `data` and their candidates from `gallery`. ([#31](https://github.com/roboflow/re-ID/pull/31))
+
+### 🌱 Changed
+
+- **Re-association skips are reported.** MOT re-association results report how many crops `query_stride` left out, under the metadata key `num_off_stride_crops`. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Junk gallery images are not candidates.** Re-association skips junk gallery images when it builds candidates. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Clearer loader errors.** The Market-1501 and MSMT17 loaders raise a clear error when a folder or list holds no images, or an MSMT17 list entry is malformed. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **New runtime dependency:** `pydeprecate>=0.9.0`. ([#31](https://github.com/roboflow/re-ID/pull/31))
+
+### 🗑️ Deprecated
+
+- **Test loaders renamed.** Use `load_market1501_test` instead of `load_market1501`, and `load_msmt17_test` instead of `load_msmt17`. The old names are deprecated in 0.2.0 and will be removed in 0.4.0. ([#31](https://github.com/roboflow/re-ID/pull/31))
+
 ## [0.1.0] — 2026-10-30
 
 First public release of `reid`: appearance embeddings and Re-ID evaluation for tracking, on top of `supervision`.
