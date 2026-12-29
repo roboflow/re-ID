@@ -236,7 +236,9 @@ class ReIDModel:
             gallery: Gallery images for the queries in ``data``. Retrieval ranks
                 each query against all of them. Re-association ranks each query
                 against the gallery crops of the same sequence ``gap_frames``
-                later.
+                later, and takes queries only from the crops in ``data`` at frames
+                divisible by ``query_stride``; ``query_stride=1`` uses every crop as a
+                query.
             protocol: Evaluation protocol. Defaults to
                 ``RetrievalProtocol``.
             batch_size: Images per embedding batch.

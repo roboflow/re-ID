@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from reid.data import load_identity_folders
+from reid.data import ReIDSplit, load_identity_folders
 from reid.eval import ReassociationProtocol
 from reid.eval.metrics import _compute_reid_metrics
 
@@ -150,6 +150,85 @@ def test_no_scorable_query_raises(tmp_path: Path) -> None:
     _write_crops(tmp_path, "S", track_ids=(1, 2), frames=(0,))
     with pytest.raises(ValueError, match="No re-association queries"):
         ReassociationProtocol().build_query_gallery(load_identity_folders(tmp_path))
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["derived", "explicit_gallery"])
+def test_crops_dropped_by_the_stride_are_counted(tmp_path: Path, explicit: bool) -> None:
+    """Only frame 0 is a multiple of the stride: the two crops at each of frames 10 and 30 are never queries."""
+    query_root = tmp_path / "query"
+    _write_crops(query_root, "S", track_ids=(1, 2), frames=(0, 10, 30))
+    gallery = None
+    if explicit:
+        _write_crops(tmp_path / "gallery", "S", track_ids=(1, 2), frames=(30,))
+        gallery = load_identity_folders(tmp_path / "gallery")
+
+    query, _, _, metadata = ReassociationProtocol(gap_frames=30, query_stride=60).build_query_gallery(
+        load_identity_folders(query_root), gallery
+    )
+
+    assert len(query) == 2
+    assert metadata["num_off_stride_crops"] == 4
+    assert metadata["num_skipped_queries"] == 0
+
+
+def test_the_error_counts_the_crops_dropped_by_the_stride(tmp_path: Path) -> None:
+    """Both crops have a match 30 frames later, but frame 100 is not a multiple of the stride."""
+    _write_crops(tmp_path / "query", "S", track_ids=(1, 2), frames=(100,))
+    _write_crops(tmp_path / "gallery", "S", track_ids=(1, 2), frames=(130,))
+    query, gallery = load_identity_folders(tmp_path / "query"), load_identity_folders(tmp_path / "gallery")
+
+    match = r"No re-association queries have a positive and at least two candidates\. .*query_stride=60: 2\."
+    with pytest.raises(ValueError, match=match):
+        ReassociationProtocol(gap_frames=30, query_stride=60).build_query_gallery(query, gallery)
+
+
+def _with_junk(split: ReIDSplit, junk: tuple[tuple[int, int], ...]) -> ReIDSplit:
+    """Relabel the crops at the given (track, frame) pairs with person ID 99, the split's only junk ID."""
+    pids = [99 if _track_and_frame(path) in junk else pid for path, pid in zip(split.image_paths, split.pids.tolist())]
+    return ReIDSplit(
+        image_paths=split.image_paths, pids=np.array(pids), camids=split.camids, gallery_junk_pids=frozenset({99})
+    )
+
+
+def test_junk_gallery_crops_are_not_candidates(tmp_path: Path) -> None:
+    """Track 3's gallery crop is junk: it is not ranked, and track 3's query has no correct match left."""
+    _write_crops(tmp_path / "query", "S", track_ids=(1, 2, 3), frames=(0,))
+    _write_crops(tmp_path / "gallery", "S", track_ids=(1, 2, 3), frames=(30,))
+    gallery = _with_junk(load_identity_folders(tmp_path / "gallery"), ((3, 30),))
+
+    query, candidates, mask, metadata = ReassociationProtocol(gap_frames=30).build_query_gallery(
+        load_identity_folders(tmp_path / "query"), gallery
+    )
+
+    assert [_track_and_frame(path) for path in candidates.image_paths] == [(1, 30), (2, 30)]
+    assert mask.tolist() == [[True, True], [True, True]]
+    assert [_track_and_frame(path) for path in query.image_paths] == [(1, 0), (2, 0)]
+    assert metadata["skipped_absent_positive"] == 1
+
+
+def test_junk_crops_do_not_count_toward_the_two_candidates(tmp_path: Path) -> None:
+    """With track 2's gallery crop junk, track 1's query faces a single candidate and cannot be scored."""
+    _write_crops(tmp_path / "query", "S", track_ids=(1,), frames=(0,))
+    _write_crops(tmp_path / "gallery", "S", track_ids=(1, 2), frames=(30,))
+    query = load_identity_folders(tmp_path / "query")
+    gallery = load_identity_folders(tmp_path / "gallery")
+    protocol = ReassociationProtocol(gap_frames=30)
+
+    assert len(protocol.build_query_gallery(query, gallery)[0]) == 1
+    with pytest.raises(ValueError, match="No re-association queries"):
+        protocol.build_query_gallery(query, _with_junk(gallery, ((2, 30),)))
+
+
+def test_junk_crops_of_derived_data_are_still_queries(tmp_path: Path) -> None:
+    """The junk set applies to the gallery side only: a junk crop is never a candidate but is still a query."""
+    _write_crops(tmp_path, "S", track_ids=(1, 2, 3), frames=(0, 30))
+    data = _with_junk(load_identity_folders(tmp_path), ((1, 0), (3, 30)))
+
+    query, gallery, _, metadata = ReassociationProtocol(gap_frames=30).build_query_gallery(data)
+
+    assert [_track_and_frame(path) for path in query.image_paths] == [(1, 0), (2, 0)]
+    assert [_track_and_frame(path) for path in gallery.image_paths] == [(1, 30), (2, 30)]
+    assert metadata["skipped_absent_positive"] == 1
 
 
 def test_duplicate_frame_record_rejected(tmp_path: Path) -> None:

@@ -79,6 +79,7 @@ def test_reassociation_scores_mot_crops(tmp_path: Path, monkeypatch: pytest.Monk
     # Queries start every 60 frames: frame 60 finds both tracks at frame 90, frame 120 has no frame 150.
     assert result.num_queries == 2
     assert result.metadata["num_skipped_queries"] == 2
+    assert result.metadata["num_off_stride_crops"] == 2  # the frame-90 crops, not counted as skipped queries
 
 
 def test_raises_when_no_query_can_be_scored() -> None:

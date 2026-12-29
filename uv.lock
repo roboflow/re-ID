@@ -2309,7 +2309,7 @@ requires-dist = [
     { name = "opencv-python" },
     { name = "pillow", specifier = ">=10" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.2.0" },
-    { name = "pydeprecate", specifier = ">=0.8.0" },
+    { name = "pydeprecate", specifier = ">=0.9.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.3" },
     { name = "safetensors", specifier = ">=0.4" },
     { name = "supervision", specifier = ">=0.26.1" },

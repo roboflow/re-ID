@@ -48,9 +48,17 @@ def _load_msmt17_list(root: str | Path, list_name: str, image_dir: str) -> ReIDS
         if len(parts) != 2:
             raise ValueError(f"{list_file}:{line_number}: expected 'path pid', got {line.strip()!r}.")
         rel_path, pid = parts
+        try:
+            pids.append(int(pid))
+            camids.append(_parse_msmt17_camid(Path(rel_path).name))
+        except (IndexError, ValueError) as error:
+            raise ValueError(
+                f"{list_file}:{line_number}: expected a numeric pid and an image named "
+                f"'<person>_<index>_<camera>_...jpg', got {line.strip()!r}."
+            ) from error
         paths.append(str(image_root / rel_path))
-        pids.append(int(pid))
-        camids.append(_parse_msmt17_camid(Path(rel_path).name))
+    if not paths:
+        raise ValueError(f"{list_file} lists no images.")
     return ReIDSplit(
         image_paths=paths,
         pids=np.array(pids, dtype=np.int32),
@@ -74,7 +82,9 @@ def load_msmt17_test(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     Raises:
         FileNotFoundError: If ``root``, ``test/``, ``list_query.txt``, or
             ``list_gallery.txt`` does not exist.
-        ValueError: If a list line is not ``path pid``.
+        ValueError: If a list line is not ``path pid``, its person ID or the
+            camera field of its image name is not a number, or a list names no
+            images.
     """
     query = _load_msmt17_list(root, "list_query.txt", "test")
     gallery = _load_msmt17_list(root, "list_gallery.txt", "test")
@@ -98,7 +108,9 @@ def load_msmt17_train(root: str | Path) -> ReIDSplit:
     Raises:
         FileNotFoundError: If ``root``, ``train/``, or ``list_train.txt`` does
             not exist.
-        ValueError: If a list line is not ``path pid``.
+        ValueError: If a list line is not ``path pid``, its person ID or the
+            camera field of its image name is not a number, or the list names no
+            images.
     """
     return _load_msmt17_list(root, "list_train.txt", "train")
 
@@ -122,7 +134,9 @@ def load_msmt17_val(root: str | Path) -> ReIDSplit:
     Raises:
         FileNotFoundError: If ``root``, ``train/``, or ``list_val.txt`` does
             not exist.
-        ValueError: If a list line is not ``path pid``.
+        ValueError: If a list line is not ``path pid``, its person ID or the
+            camera field of its image name is not a number, or the list names no
+            images.
     """
     return _load_msmt17_list(root, "list_val.txt", "train")
 
@@ -131,8 +145,6 @@ def load_msmt17_val(root: str | Path) -> ReIDSplit:
     target=load_msmt17_test,
     deprecated_in="0.2.0",
     remove_in="0.4.0",
-    template_mgs="`reid.%(source_name)s` was deprecated in v%(deprecated_in)s in favor of `reid.%(target_name)s`. "
-    "It will be removed in v%(remove_in)s.",
 )
 def load_msmt17(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the MSMT17 test query and gallery from ``root``.
@@ -178,7 +190,7 @@ def _load_market1501_dir(root: str | Path, image_dir: str) -> ReIDSplit:
     if not root.exists():
         raise FileNotFoundError(f"Market-1501 root not found: {root}")
     subdir = root / image_dir
-    if not subdir.exists():
+    if not subdir.is_dir():
         raise FileNotFoundError(f"Market-1501 sub-directory not found: {subdir}")
     paths, pids, camids = [], [], []
     for img_path in sorted(subdir.glob("*.jpg")):
@@ -186,6 +198,8 @@ def _load_market1501_dir(root: str | Path, image_dir: str) -> ReIDSplit:
         paths.append(str(img_path))
         pids.append(pid)
         camids.append(camid)
+    if not paths:
+        raise FileNotFoundError(f"No .jpg images found in {subdir}.")
     return ReIDSplit(
         image_paths=paths,
         pids=np.array(pids, dtype=np.int32),
@@ -208,7 +222,7 @@ def load_market1501_test(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
 
     Raises:
         FileNotFoundError: If ``root``, ``query/``, or ``bounding_box_test/``
-            does not exist.
+            does not exist, or a folder holds no ``.jpg`` image.
         ValueError: If an image file name does not start with
             ``<person>_c<camera>``, such as a hidden ``._*`` file macOS writes.
     """
@@ -231,7 +245,7 @@ def load_market1501_train(root: str | Path) -> ReIDSplit:
 
     Raises:
         FileNotFoundError: If ``root`` or ``bounding_box_train/`` does not
-            exist.
+            exist, or the folder holds no ``.jpg`` image.
         ValueError: If an image file name does not start with
             ``<person>_c<camera>``, such as a hidden ``._*`` file macOS writes.
     """
@@ -242,8 +256,6 @@ def load_market1501_train(root: str | Path) -> ReIDSplit:
     target=load_market1501_test,
     deprecated_in="0.2.0",
     remove_in="0.4.0",
-    template_mgs="`reid.%(source_name)s` was deprecated in v%(deprecated_in)s in favor of `reid.%(target_name)s`. "
-    "It will be removed in v%(remove_in)s.",
 )
 def load_market1501(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the Market-1501 test query and gallery from ``root``.

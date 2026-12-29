@@ -83,6 +83,20 @@ def test_msmt17_rejects_list_lines_with_extra_columns(tmp_path: Path) -> None:
         load_msmt17_test(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "bad_line, cause",
+    [("0000/noname.jpg 0", IndexError), (f"{_MSMT17_IMAGE} abc", ValueError)],
+    ids=["malformed-name", "non-numeric-person-id"],
+)
+def test_msmt17_names_the_list_line_it_cannot_parse(tmp_path: Path, bad_line: str, cause: type[Exception]) -> None:
+    _write_msmt17(tmp_path, list_line=f"{_MSMT17_IMAGE} 42\n{bad_line}")
+
+    with pytest.raises(ValueError, match="list_query.txt:2: expected a numeric pid") as raised:
+        load_msmt17_test(tmp_path)
+
+    assert isinstance(raised.value.__cause__, cause)
+
+
 _MSMT17_TRAIN_IMAGE = "0000/0000_000_01_0303morning_0015_0.jpg"
 _MSMT17_VAL_IMAGE = "0000/0000_007_14_0303morning_0036_0.jpg"
 
@@ -105,3 +119,23 @@ def test_msmt17_train_and_val_each_read_their_own_list(
     loaded = loader(tmp_path)
 
     assert loaded.image_paths == (str(tmp_path / "train" / image),)
+
+
+@pytest.mark.parametrize("as_file", [False, True], ids=["empty-folder", "regular-file"])
+def test_market1501_train_rejects_a_training_path_without_images(tmp_path: Path, as_file: bool) -> None:
+    train_path = tmp_path / "bounding_box_train"
+    if as_file:
+        train_path.write_bytes(b"")
+    else:
+        train_path.mkdir()
+
+    with pytest.raises(FileNotFoundError, match="bounding_box_train"):
+        load_market1501_train(tmp_path)
+
+
+def test_msmt17_rejects_a_list_that_names_no_images(tmp_path: Path) -> None:
+    (tmp_path / "train").mkdir()
+    (tmp_path / "list_train.txt").write_text("\n  \n")
+
+    with pytest.raises(ValueError, match="list_train.txt lists no images"):
+        load_msmt17_train(tmp_path)
