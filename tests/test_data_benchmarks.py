@@ -94,8 +94,10 @@ def test_msmt17_rejects_list_lines_with_extra_columns(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "bad_line, cause",
-    [("0000/noname.jpg 0", IndexError), (f"{_MSMT17_IMAGE} abc", ValueError)],
-    ids=["malformed-name", "non-numeric-person-id"],
+    [
+        pytest.param("0000/noname.jpg 0", IndexError, id="malformed-name"),
+        pytest.param(f"{_MSMT17_IMAGE} abc", ValueError, id="non-numeric-person-id"),
+    ],
 )
 def test_msmt17_names_the_list_line_it_cannot_parse(tmp_path: Path, bad_line: str, cause: type[Exception]) -> None:
     _write_msmt17(tmp_path, list_line=f"{_MSMT17_IMAGE} 42\n{bad_line}")
@@ -130,7 +132,7 @@ def test_msmt17_train_and_val_each_read_their_own_list(
     assert loaded.image_paths == (str(tmp_path / "train" / image),)
 
 
-@pytest.mark.parametrize("as_file", [False, True], ids=["empty-folder", "regular-file"])
+@pytest.mark.parametrize("as_file", [pytest.param(False, id="empty-folder"), pytest.param(True, id="regular-file")])
 def test_market1501_train_rejects_a_training_path_without_images(tmp_path: Path, as_file: bool) -> None:
     train_path = tmp_path / "bounding_box_train"
     if as_file:
@@ -153,13 +155,21 @@ def test_msmt17_rejects_a_list_that_names_no_images(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "loader, root, folder, message, missing",
     [
-        (load_msmt17_test, "missing", None, "MSMT17 root not found", "missing"),
-        (load_msmt17_train, ".", None, "MSMT17 sub-directory not found", "train"),
-        (load_msmt17_val, ".", "train", "MSMT17 list file not found", "list_val.txt"),
-        (load_market1501_test, "missing", None, "Market-1501 root not found", "missing"),
-        (load_market1501_train, ".", None, "Market-1501 sub-directory not found", "bounding_box_train"),
+        pytest.param(load_msmt17_test, "missing", None, "MSMT17 root not found", "missing", id="msmt17-root"),
+        pytest.param(load_msmt17_train, ".", None, "MSMT17 sub-directory not found", "train", id="msmt17-folder"),
+        pytest.param(load_msmt17_val, ".", "train", "MSMT17 list file not found", "list_val.txt", id="msmt17-list"),
+        pytest.param(
+            load_market1501_test, "missing", None, "Market-1501 root not found", "missing", id="market1501-root"
+        ),
+        pytest.param(
+            load_market1501_train,
+            ".",
+            None,
+            "Market-1501 sub-directory not found",
+            "bounding_box_train",
+            id="market1501-folder",
+        ),
     ],
-    ids=["msmt17-root", "msmt17-folder", "msmt17-list", "market1501-root", "market1501-folder"],
 )
 def test_loaders_name_the_missing_path(
     tmp_path: Path,
@@ -179,10 +189,11 @@ def test_loaders_name_the_missing_path(
 @pytest.mark.parametrize(
     "old_loader, new_loader, write_dataset",
     [
-        (load_market1501, load_market1501_test, _write_market1501),
-        (load_msmt17, load_msmt17_test, partial(_write_msmt17, list_line=f"{_MSMT17_IMAGE} 42")),
+        pytest.param(load_market1501, load_market1501_test, _write_market1501, id="market1501"),
+        pytest.param(
+            load_msmt17, load_msmt17_test, partial(_write_msmt17, list_line=f"{_MSMT17_IMAGE} 42"), id="msmt17"
+        ),
     ],
-    ids=["market1501", "msmt17"],
 )
 def test_deprecated_loader_warns_and_returns_the_new_loaders_splits(
     tmp_path: Path,

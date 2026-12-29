@@ -168,7 +168,7 @@ def test_no_scorable_query_raises(tmp_path: Path) -> None:
         ReassociationProtocol().build_query_gallery(load_identity_folders(tmp_path))
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["derived", "explicit_gallery"])
+@pytest.mark.parametrize("explicit", [pytest.param(False, id="derived"), pytest.param(True, id="explicit_gallery")])
 def test_crops_dropped_by_the_stride_are_counted(tmp_path: Path, explicit: bool) -> None:
     """Only frame 0 is a multiple of the stride: the two crops at each of frames 10 and 30 are never queries."""
     query_root = tmp_path / "query"

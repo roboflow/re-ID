@@ -150,12 +150,12 @@ def load_msmt17_val(root: str | Path) -> ReIDSplit:
 @deprecated(
     target=load_msmt17_test,
     deprecated_in="0.2.0",
-    remove_in="0.4.0",
+    remove_in="0.5.0",
 )
 def load_msmt17(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the MSMT17 test query and gallery from ``root``.
 
-    Deprecated since 0.2.0 and will be removed in 0.4.0. Use
+    Deprecated since 0.2.0 and will be removed in 0.5.0. Use
     ``load_msmt17_test``, which takes the same ``root`` and returns the same
     query and gallery.
 
@@ -261,12 +261,12 @@ def load_market1501_train(root: str | Path) -> ReIDSplit:
 @deprecated(
     target=load_market1501_test,
     deprecated_in="0.2.0",
-    remove_in="0.4.0",
+    remove_in="0.5.0",
 )
 def load_market1501(root: str | Path) -> tuple[ReIDSplit, ReIDSplit]:
     """Load the Market-1501 test query and gallery from ``root``.
 
-    Deprecated since 0.2.0 and will be removed in 0.4.0. Use
+    Deprecated since 0.2.0 and will be removed in 0.5.0. Use
     ``load_market1501_test``, which takes the same ``root`` and returns the
     same query and gallery.
 

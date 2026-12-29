@@ -13,13 +13,13 @@ All notable changes to this project are documented in this file.
 ### 🌱 Changed
 
 - **Re-association skips are reported.** MOT re-association results report how many crops `query_stride` left out, under the metadata key `num_off_stride_crops`. ([#31](https://github.com/roboflow/re-ID/pull/31))
-- **Junk gallery images are not candidates.** Re-association skips junk gallery images when it builds candidates. ([#31](https://github.com/roboflow/re-ID/pull/31))
-- **Clearer loader errors.** The Market-1501 and MSMT17 loaders raise a clear error when a folder or list holds no images, or an MSMT17 list entry is malformed. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Junk gallery images are not candidates.** Re-association skips junk gallery images when it builds candidates. Data in which every image has the default junk ID `-1` now raises an error; if `-1` is a real person in your data, build the `ReIDSplit` with `gallery_junk_pids=frozenset()`. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Clearer loader errors.** The Market-1501 and MSMT17 loaders raise a clear error when a folder or list holds no images, or an MSMT17 list entry is malformed. An empty folder or list used to load as an empty split; check the dataset path if you now see this error. ([#31](https://github.com/roboflow/re-ID/pull/31))
 - **New runtime dependency:** `pydeprecate>=0.9.0`. ([#31](https://github.com/roboflow/re-ID/pull/31))
 
 ### 🗑️ Deprecated
 
-- **Test loaders renamed.** Use `load_market1501_test` instead of `load_market1501`, and `load_msmt17_test` instead of `load_msmt17`. The old names are deprecated in 0.2.0 and will be removed in 0.4.0. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **Test loaders renamed.** Use `load_market1501_test` instead of `load_market1501`, and `load_msmt17_test` instead of `load_msmt17`. The old names are deprecated in 0.2.0 and will be removed in 0.5.0. ([#31](https://github.com/roboflow/re-ID/pull/31))
 
 ## [0.1.0] — 2026-10-30
 
