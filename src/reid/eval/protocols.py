@@ -57,7 +57,9 @@ class EvaluationProtocol(ABC):
             gallery: Gallery images for the queries in ``data``. Retrieval ranks
                 each query against all of them. Re-association ranks each query
                 against the gallery crops of the same sequence ``gap_frames``
-                later.
+                later, and takes queries only from the crops in ``data`` at frames
+                divisible by ``query_stride``; ``query_stride=1`` uses every crop as a
+                query.
 
         Returns:
             ``(query, gallery, candidate_mask, metadata)``. ``candidate_mask``
@@ -169,10 +171,14 @@ class ReassociationProtocol(EvaluationProtocol):
     """Rank same-sequence candidates at a fixed frame gap after each query.
 
     Queries use frames divisible by ``query_stride`` and need a future positive
-    among at least two candidates; other queries are skipped.
+    among at least two candidates; other queries are skipped. Result metadata
+    counts the crops at other frames in ``num_off_stride_crops``, which
+    ``num_skipped_queries`` does not include.
 
     With an explicit gallery, queries come from ``data`` and their candidates
-    from ``gallery``.
+    from ``gallery``. Gallery images whose person ID is in the
+    ``gallery_junk_pids`` of the split they come from are skipped as junk, so
+    they are never candidates.
 
     Args:
         gap_frames: Frames between a query and its candidates.

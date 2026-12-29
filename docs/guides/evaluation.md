@@ -133,7 +133,19 @@ Use `"full"` for sequences kept only for evaluation. Use `"train_half"` and `"va
 
 Re-association reports `rank1`, the percentage of queries whose correct match is the closest of their candidates, and `mrr`, the [mean reciprocal rank](../learn/metrics.md#mrr): each query scores 1/r, where r is the rank of its correct match (1 at rank 1, 1/2 at rank 2), and `mrr` averages these scores. Each query has exactly one correct match, so mean average precision is the mean reciprocal rank.
 
-To evaluate query and gallery crops you cut separately, load each folder with `load_identity_folders` and pass both to `model.evaluate`. Cut both with `generate_mot_patches` from the same ground truth, so a track ID names the same person in both.
+To evaluate query and gallery crops you cut separately, load each folder with `load_identity_folders` and pass both to `model.evaluate` with `ReassociationProtocol`. Without `protocol`, retrieval is used, which finds no correct match between two such folders and raises a `ValueError`.
+
+```python
+from reid import load_identity_folders
+from reid.eval import ReassociationProtocol
+
+query = load_identity_folders("/path/to/query/crops")
+gallery = load_identity_folders("/path/to/gallery/crops")
+result = model.evaluate(query, gallery, protocol=ReassociationProtocol(gap_frames=30))
+print(result.metrics)
+```
+
+Cut both folders with `generate_mot_patches` from the same ground truth, so a track ID names the same person in both. Queries are still taken only from the query crops at frames divisible by `query_stride`; `query_stride=1` uses every crop as a query. `result.metadata["num_off_stride_crops"]` counts the crops the stride left out, with or without a separate gallery, and `num_skipped_queries` does not include them.
 
 Re-association scores rankings of saved crops; it does not run a tracker or decide any match. Set `gap_frames` to the gaps your tracker has to bridge, and measure tracking performance separately with [Roboflow Trackers](https://github.com/roboflow/trackers).
 

@@ -8,7 +8,7 @@
 
 `reid` turns a person crop into an appearance embedding, a vector that is close for crops of the same person and far apart for different people. It loads pretrained OSNet and FastReID checkpoints, embeds `supervision.Detections` from any detector or crops saved on disk, and measures how well a model matches people: across cameras with retrieval on Market-1501 and MSMT17, or over time with re-association on crops cut from MOT-format video. Requires Python 3.10 or newer.
 
-https://github.com/user-attachments/assets/68fe0a58-1414-4776-a4a0-412cbcb68643
+<video src="https://github.com/user-attachments/assets/68fe0a58-1414-4776-a4a0-412cbcb68643" controls muted><a href="https://reid.roboflow.com/"><img src="docs/assets/reid-gallery-retrieval-poster.webp" alt="Gallery retrieval with osnet_x1_0_msmt17_combineall"></a></video>
 
 Gallery retrieval with `osnet_x1_0_msmt17_combineall`: crops ranked by cosine distance to a query player, closest first. The other [pretrained models](#pretrained-models) work the same way.
 
@@ -118,6 +118,10 @@ For crops cut from video, `ReassociationProtocol` asks whether the model recogni
 | [Load a model](docs/guides/loading.md)          | Load pretrained names, saved models, Hugging Face repositories, and weights files, and set image preprocessing |
 | [Evaluate a model](docs/guides/evaluation.md)   | Score a model on Market-1501, your own identity folders, or crops cut from video                               |
 | [Understand the metrics](docs/learn/metrics.md) | Read mAP, rank-k, mINP, and MRR, and see why tracking needs re-association                                     |
+
+## Contributing
+
+Bug reports, fixes and ideas are welcome. The [contributing guide](.github/CONTRIBUTING.md) covers the setup, tests and pull requests. Please follow the [code of conduct](.github/CODE_OF_CONDUCT.md), and report security problems [privately](.github/SECURITY.md).
 
 ## Citation
 

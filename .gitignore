@@ -219,6 +219,8 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Local eval / scratch
+.claude/state/
+.plans/
 .reports/
 .temp/
 releases/

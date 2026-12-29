@@ -64,6 +64,13 @@ class ReIDSplit:
         split, such as Market-1501. Person and camera IDs are kept as they are. Images of ``gallery_junk_pids``, which
         a training split shouldn't hold, go to neither split, with a warning.
 
+        If the split has real camera IDs, score the validation split with ``model.evaluate(val, val)``: each image is a
+        query against the whole split with the real camera IDs, and images of the same person from the same camera,
+        the query's own image included, are ignored. People seen by only one camera are not scored.
+        ``model.evaluate(val)`` instead replaces the camera IDs, so same-camera images count as matches. Use it for a
+        split without camera IDs (all ``-1``), such as one from ``load_identity_folders``, where
+        ``model.evaluate(val, val)`` has no match left and raises ``ValueError``.
+
         Args:
             num_val_identities: Number of people in the validation split, at least 1 and fewer than the people in the
                 split.
