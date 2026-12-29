@@ -2,7 +2,8 @@
 name = "reid"
 version = "0.1.0"
 description = "Re-identification model stack for appearance embeddings"
-readme = "README.md"
+# setup.py builds the readme from README.md, with links that work on PyPI.
+dynamic = ["readme"]
 authors = [
   { name = "Roboflow et al.", email = "develop@roboflow.com" },
 ]
