@@ -18,6 +18,7 @@ from torch.utils.data import Sampler
 
 from reid.data.identity_crops import _indices_by_label
 from reid.data.mot import _parse_crop_path
+from reid.data.splits import ReIDSplit
 
 
 class PKSampler(Sampler[list[int]]):
@@ -98,26 +99,27 @@ class PKSampler(Sampler[list[int]]):
         return unused[: self._crops_per_identity]
 
 
-def build_sequence_groups(image_paths: Sequence[str], labels: np.ndarray) -> list[list[int]]:
+def build_sequence_groups(image_paths: Sequence[str], pids: np.ndarray) -> list[list[int]]:
     """Group the identities by sequence, so that ``PKSampler`` can draw each batch from one sequence.
 
-    Each identity's sequence is read from its first crop's path, ``{sequence}_{track}/{sequence}_{frame}.jpg`` as
-    ``generate_mot_patches`` writes it. Sequences with a single identity are left out, with a warning, since a batch
-    needs 2 identities.
+    Each crop's sequence is read from its path, ``{sequence}_{track}/{sequence}_{frame}.jpg`` as
+    ``generate_mot_patches`` writes it. An identity's crops must all come from one sequence. Sequences with a single
+    identity are left out, with a warning, since a batch needs 2 identities.
 
     Args:
         image_paths: Path of each crop.
-        labels: Identity of each crop, numbered from 0.
+        pids: Person ID of each crop.
 
     Returns:
-        The identities of each sequence that holds at least 2.
+        The person IDs of each sequence that holds at least 2.
 
     Raises:
-        ValueError: If a path doesn't name its sequence, or no sequence holds 2 identities.
+        ValueError: If a path doesn't name its sequence, a person ID has crops in more than one sequence, or no
+            sequence holds 2 identities.
     """
-    # Read each identity's sequence from the path of its first crop
+    # Read each identity's sequence from the paths of its crops
     sequence_of_identity: dict[int, str] = {}
-    for path, label in zip(image_paths, labels.tolist()):
+    for path, pid in zip(image_paths, pids.tolist()):
         try:
             sequence, _, _ = _parse_crop_path(Path(path))
         except ValueError as error:
@@ -126,7 +128,13 @@ def build_sequence_groups(image_paths: Sequence[str], labels: np.ndarray) -> lis
                 "{sequence}_{track}/{sequence}_{frame}.jpg as generate_mot_patches writes it, but got "
                 f"{path}. Leave sample_per_sequence off for crops named another way."
             ) from error
-        sequence_of_identity.setdefault(label, sequence)
+        first_sequence = sequence_of_identity.setdefault(pid, sequence)
+        if sequence != first_sequence:
+            raise ValueError(
+                "sample_per_sequence=True needs each sequence to have its own person IDs, but person ID "
+                f"{pid} has crops in both {first_sequence} and {sequence}. Renumber the person IDs so that no two "
+                "sequences share one, or leave sample_per_sequence off."
+            )
     identities_by_sequence: dict[str, list[int]] = {}
     for identity, sequence in sequence_of_identity.items():
         identities_by_sequence.setdefault(sequence, []).append(identity)
@@ -146,3 +154,14 @@ def build_sequence_groups(image_paths: Sequence[str], labels: np.ndarray) -> lis
             stacklevel=3,
         )
     return [identities for identities in identities_by_sequence.values() if len(identities) >= 2]
+
+
+def drop_ungrouped_crops(split: ReIDSplit, groups: Sequence[Sequence[int]]) -> ReIDSplit:
+    """Return a new split with only the crops of the people in ``groups``, which hold person IDs."""
+    kept = np.isin(split.pids, np.concatenate(groups))
+    return ReIDSplit(
+        image_paths=np.asarray(split.image_paths)[kept].tolist(),
+        pids=split.pids[kept],
+        camids=split.camids[kept],
+        gallery_junk_pids=split.gallery_junk_pids,
+    )

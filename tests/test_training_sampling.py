@@ -98,17 +98,22 @@ def test_an_identity_of_a_small_group_is_drawn_as_often_as_one_of_a_large_group(
 
 
 def test_groups_the_identities_of_each_sequence() -> None:
-    image_paths = ["a_0/a_000000.jpg", "b_1/b_000000.jpg", "a_2/a_000000.jpg", "b_3/b_000000.jpg"]
+    image_paths = [
+        "seq_1_0/seq_1_000000.jpg",
+        "seq_2_1/seq_2_000000.jpg",
+        "seq_1_2/seq_1_000000.jpg",
+        "seq_2_3/seq_2_000000.jpg",
+    ]
 
-    groups = build_sequence_groups(image_paths, labels=np.array([0, 1, 2, 3]))
+    groups = build_sequence_groups(image_paths, pids=np.array([0, 1, 2, 3]))
 
-    assert groups == [[0, 2], [1, 3]]  # identities 0 and 2 are in sequence a, 1 and 3 in b
+    assert groups == [[0, 2], [1, 3]]  # identities 0 and 2 are in sequence seq_1, 1 and 3 in seq_2
 
 
 def test_leaves_out_a_sequence_with_a_single_identity_with_a_warning() -> None:
     image_paths = ["a_0/a_000000.jpg", "a_1/a_000000.jpg", "b_2/b_000000.jpg"]
 
     with pytest.warns(UserWarning, match="Sequences with a single identity will be left out.*: b."):
-        groups = build_sequence_groups(image_paths, labels=np.array([0, 1, 2]))
+        groups = build_sequence_groups(image_paths, pids=np.array([0, 1, 2]))
 
     assert groups == [[0, 1]]  # identity 2 is alone in sequence b

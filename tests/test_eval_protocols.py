@@ -117,6 +117,19 @@ class TestSettings:
         with pytest.raises(ValueError, match=f"{setting} must be a positive integer"):
             protocol_class(**{setting: 0})
 
+    @pytest.mark.parametrize(
+        ("base", "expected"),
+        [
+            (RetrievalProtocol, "Custom(queries_per_id=1, min_crops=2, seed=0, distance='cosine')"),
+            (ReassociationProtocol, "Custom(gap_frames=30, query_stride=60, distance='cosine')"),
+            (EvaluationProtocol, "<Custom distance='cosine'>"),
+        ],
+    )
+    def test_repr_names_the_subclass(self, base: type[EvaluationProtocol], expected: str) -> None:
+        methods = {"_build_query_gallery": lambda *arguments: None, "metric_values": lambda *arguments: {}}
+
+        assert repr(type("Custom", (base,), methods)()) == expected
+
     def test_min_crops_must_leave_a_gallery_image(self) -> None:
         with pytest.raises(ValueError, match="min_crops must be > queries_per_id"):
             RetrievalProtocol(queries_per_id=2, min_crops=2)  # both crops would become queries
