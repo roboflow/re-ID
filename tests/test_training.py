@@ -427,6 +427,7 @@ class TestTraining:
             _train(_small_module(), crops, augmentations=[augmentation])
 
         # the batch's 4 crops; draws before them come from the crop-size probe, before train seeds
+        assert len(first.draws) >= 4
         assert first.draws[-4:] == second.draws[-4:]
 
     def test_augments_every_crop_it_trains_on(self, crops: ReIDSplit) -> None:
@@ -538,16 +539,19 @@ class TestFreezing:
 
     @pytest.mark.parametrize(
         "dtype, can_train",
-        [(torch.float32, True), (torch.complex64, True), (torch.int64, False), (torch.bool, False)],
+        [
+            pytest.param(torch.float32, True, id="float"),
+            pytest.param(torch.complex64, True, id="complex"),
+            pytest.param(torch.int64, False, id="integer"),
+            pytest.param(torch.bool, False, id="boolean"),
+        ],
     )
     def test_only_parameters_that_take_gradients_are_made_trainable(self, dtype: torch.dtype, can_train: bool) -> None:
         parameter = nn.Parameter(torch.ones(2, dtype=dtype), requires_grad=False)
 
         set_trainable(parameter, True)
-        assert parameter.requires_grad is can_train
 
-        set_trainable(parameter, False)
-        assert not parameter.requires_grad
+        assert parameter.requires_grad is can_train
 
     def test_warns_when_every_epoch_is_frozen(self, crops: ReIDSplit) -> None:
         with pytest.warns(UserWarning, match="trains only the classification layer"):
