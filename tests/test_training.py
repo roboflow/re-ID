@@ -13,6 +13,7 @@ import csv
 import json
 import math
 import random
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -533,9 +534,46 @@ class TestValidation:
         assert not (tmp_path / "out" / "last").exists()  # found before training
         assert not (tmp_path / "out" / "metrics.csv").exists()
 
-    def test_warns_that_validation_arguments_without_val_data_are_ignored(self, crops: ReIDSplit) -> None:
-        with pytest.warns(UserWarning, match="val_protocol and checkpoint_metric will be ignored without val_data"):
-            _train(_small_module(), crops, val_protocol=ReassociationProtocol(), checkpoint_metric="mrr")
+    def test_no_worse_warning_when_best_epoch_ties_score_before_training(
+        self, crops: ReIDSplit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_validation_scores(monkeypatch, [20.0, 20.0])
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="The weights before training scored")
+            _train(_small_module(), crops, val_data=crops)
+
+    def test_verbose_prints_scores_before_training_and_best_epoch(
+        self, crops: ReIDSplit, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 30.0, 8.0])
+
+        _train(_small_module(), crops, epochs=2, val_data=crops, verbose=True)
+
+        output = capsys.readouterr().out
+        assert "before training  val/map 5.00" in output
+        assert "best epoch 1  val/map 30.00" in output
+
+    @pytest.mark.parametrize(
+        ("settings", "ignored"),
+        [
+            (
+                {"val_protocol": ReassociationProtocol(), "checkpoint_metric": "mrr"},
+                "val_protocol and checkpoint_metric",
+            ),
+            ({"val_gallery": _missing_crops([0])}, "val_gallery"),
+        ],
+    )
+    def test_warns_that_validation_arguments_without_val_data_are_ignored(
+        self, crops: ReIDSplit, settings: dict[str, object], ignored: str
+    ) -> None:
+        with pytest.warns(UserWarning, match=f"^{ignored} will be ignored without val_data"):
+            _train(_small_module(), crops, **settings)
+
+    def test_run_without_validation_arguments_warns_of_none_ignored(self, crops: ReIDSplit) -> None:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*will be ignored")
+            _train(_small_module(), crops)
 
     def test_failed_validation_keeps_weights_and_restores_model(
         self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -553,7 +591,7 @@ class TestValidation:
 
 
 class TestOutputDir:
-    """``output_dir`` holds ``last/``, ``metrics.csv`` and ``training_config.json``."""
+    """``output_dir`` holds ``last/``, ``best/``, ``metrics.csv`` and ``training_config.json``."""
 
     def test_last_reloads_as_the_trained_model(self, run: Run) -> None:
         model, _, output_dir = run
@@ -773,13 +811,20 @@ class TestInputGuards:
         with pytest.raises(TypeError, match=f"{argument} must be a ReIDSplit"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), **settings)
 
-    def test_rejects_a_val_protocol_passed_as_a_class(self) -> None:
-        with pytest.raises(TypeError, match=r"such as ReassociationProtocol\(\), not the class itself"):
+    @pytest.mark.parametrize(
+        ("val_protocol", "message"),
+        [
+            (ReassociationProtocol, r"such as ReassociationProtocol\(\), not the class itself"),  # no parentheses
+            ("retrieval", "val_protocol must be an EvaluationProtocol, .* got str"),
+        ],
+    )
+    def test_rejects_a_val_protocol_passed_as_a_class(self, val_protocol: object, message: str) -> None:
+        with pytest.raises(TypeError, match=message):
             _train(
                 _osnet(),
                 _missing_crops([0, 0, 1, 1]),
                 val_data=_missing_crops([0, 0, 1, 1]),
-                val_protocol=ReassociationProtocol,  # the class, without parentheses
+                val_protocol=val_protocol,
             )
 
     @pytest.mark.parametrize(

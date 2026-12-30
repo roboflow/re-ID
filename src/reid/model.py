@@ -288,8 +288,8 @@ class ReIDModel:
         With ``val_data``, we score the model with ``evaluate`` before training and after every epoch. With
         ``output_dir`` too, ``best/`` holds the epoch with the highest ``checkpoint_metric``, a tie going to the later
         epoch. The score before training is never picked. If every epoch scores lower than it, training made the model
-        worse on ``val_data``, and a warning says so. Validation doesn't change training's random draws, so a seed
-        trains the same way with or without it.
+        worse on ``val_data``, and a warning says so. Validation doesn't change training's random draws on
+        CPU, so a seed trains the same way there with or without it.
 
         With ``output_dir``, ``train`` writes ``training_config.json`` before the first epoch. After every epoch it
         saves the model to ``last/`` and adds a row to ``metrics.csv``. With ``val_data``,
@@ -464,7 +464,7 @@ class ReIDModel:
             config = {
                 "architecture": self._architecture_name,
                 "val_protocol": None if val_data is None else repr(val_protocol),
-                # With a val_gallery, val_protocol splits nothing, so its settings for the split aren't used
+                # With a val_gallery, RetrievalProtocol splits nothing, so its settings for the split aren't used
                 "val_gallery": None if val_data is None else val_gallery is not None,
                 "checkpoint_metric": None if val_data is None else checkpoint_metric,
                 "epochs": epochs,

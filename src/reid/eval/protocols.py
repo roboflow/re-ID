@@ -28,9 +28,10 @@ class EvaluationProtocol(ABC):
     what lets several models, or several training epochs, be scored on
     identical inputs.
 
-    Subclasses implement ``_build_query_gallery`` and ``metric_values``. A subclass
-    with settings of its own should also define ``__repr__``, which is how
-    ``ReIDModel.train`` records the protocol in ``training_config.json``.
+    Subclasses implement ``_build_query_gallery`` and ``metric_values``, and set
+    ``name`` and ``metric_names``. A subclass with settings of its own should also
+    define ``__repr__``, which is how ``ReIDModel.train`` records the protocol in
+    ``training_config.json``.
 
     Attributes:
         name: Protocol name recorded in result metadata.
