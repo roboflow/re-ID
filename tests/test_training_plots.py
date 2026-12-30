@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -35,6 +36,15 @@ def _write_run(output_dir: Path, rows: list[str]) -> Path:
     (output_dir / "metrics.csv").write_text("\n".join(["epoch,lr,train/loss,val/map,val/rank1", *rows]) + "\n")
     (output_dir / "training_config.json").write_text(json.dumps({"checkpoint_metric": "map"}))
     return output_dir
+
+
+def _history(scores: list[float | None]) -> list[dict[str, float]]:
+    """A history of ``val/map`` scores, ``scores[0]`` before training, with ``None`` for an epoch without a score."""
+    history = []
+    for epoch, score in enumerate(scores):
+        row = {"epoch": epoch} if epoch == 0 else {"epoch": epoch, "lr": 0.1, "train/loss": 2.0}
+        history.append(row if score is None else {**row, "val/map": score})
+    return history
 
 
 def _marked_epochs(figure: Figure) -> dict[str, list[float]]:
@@ -67,6 +77,64 @@ class TestTrainingHistory:
         figure.savefig(io.BytesIO())  # matplotlib lays the panels out, and warns, only when it draws them
 
         assert _marked_epochs(figure) == {"losses": marked, "validation": marked, "learning rate": []}
+
+    @pytest.mark.parametrize(
+        ("checkpoint_metric", "best_epoch", "label"), [("auto", 2, "best val/map"), ("rank1", 1, "best val/rank1")]
+    )
+    def test_label_names_the_metric_that_marks_a_history_list(
+        self, checkpoint_metric: str, best_epoch: int, label: str
+    ) -> None:
+        """A list doesn't say which metric picked ``best/``, so the plot says which one it marks by."""
+        history = [
+            {"epoch": 0, "val/map": 50.0, "val/rank1": 60.0},
+            {"epoch": 1, "lr": 0.1, "train/loss": 2.0, "val/map": 70.0, "val/rank1": 90.0},
+            {"epoch": 2, "lr": 0.1, "train/loss": 1.5, "val/map": 80.0, "val/rank1": 75.0},
+            {"epoch": 3, "lr": 0.1, "train/loss": 1.2, "val/map": 60.0, "val/rank1": 65.0},
+        ]
+
+        figure = plot_training_history(history, checkpoint_metric)
+
+        _, validation, _ = figure.axes
+        assert _marked_epochs(figure)["validation"] == [best_epoch]
+        assert [text.get_text().strip() for text in validation.texts] == [label]
+
+    @pytest.mark.parametrize("checkpoint_metric", ["auto", "map"])
+    @pytest.mark.parametrize(
+        ("scores", "marked"),
+        [
+            pytest.param([50.0, 70.0, 60.0, None], [1], id="blank-last-row"),
+            pytest.param([50.0, math.nan, 70.0, 60.0], [2], id="nan-in-epoch-1"),
+            pytest.param([50.0, math.nan, math.nan], [], id="nan-after-every-epoch"),
+            pytest.param([50.0, 70.0, math.inf, 60.0], [2], id="infinity-is-a-score"),
+        ],
+    )
+    def test_marks_the_epoch_train_would_pick(
+        self, scores: list[float | None], marked: list[float], checkpoint_metric: str
+    ) -> None:
+        """``train`` keeps the last epoch whose score is at least the best so far, which a NaN never is."""
+        figure = plot_training_history(_history(scores), checkpoint_metric)
+
+        assert _marked_epochs(figure) == {"losses": marked, "validation": marked, "learning rate": []}
+
+    @pytest.mark.parametrize("from_folder", [False, True])
+    def test_rejects_a_history_without_epochs(self, tmp_path: Path, from_folder: bool) -> None:
+        history = _write_run(tmp_path / "out", rows=[]) if from_folder else []
+
+        with pytest.raises(ValueError, match="history holds no epochs"):
+            plot_training_history(history)
+
+    @pytest.mark.parametrize(
+        ("scores", "checkpoint_metric", "message"),
+        [
+            pytest.param([50.0, 70.0], "mAP", "'mAP' isn't a metric of the history, which holds map", id="misspelled"),
+            pytest.param([None, None], "map", "the history holds no validation scores", id="no-scores-at-all"),
+        ],
+    )
+    def test_rejects_a_metric_the_history_does_not_hold(
+        self, scores: list[float | None], checkpoint_metric: str, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            plot_training_history(_history(scores), checkpoint_metric)
 
 
 class TestEmbeddingsPlot:

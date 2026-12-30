@@ -925,6 +925,13 @@ class TestBestEpochMark:
 
         assert _marked_epochs(figure) == [{1}, {1}, set()]
 
+    def test_marks_nothing_for_a_run_without_validation(self, run: Run) -> None:
+        _, _, output_dir = run
+
+        figure = plot_training_history(output_dir)
+
+        assert _marked_epochs(figure) == [set(), set()]  # losses and learning rate
+
 
 class TestInputGuards:
     """Arguments that can't work raise before any crop is read."""
