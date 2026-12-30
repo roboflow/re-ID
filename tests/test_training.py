@@ -14,17 +14,27 @@ import json
 import math
 import random
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from matplotlib.figure import Figure
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 from torch.optim.lr_scheduler import OneCycleLR, StepLR
 from torchvision.transforms import CenterCrop
 
-from reid import ReassociationProtocol, ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
+from reid import (
+    ReassociationProtocol,
+    ReIDModel,
+    ReIDPreprocessing,
+    ReIDSplit,
+    load_identity_folders,
+    plot_training_history,
+)
 from reid.architectures import build_architecture
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE
 from reid.eval import EvaluationProtocol, RetrievalProtocol
@@ -52,6 +62,37 @@ def _small_module() -> ReIDModel:
 def crops(tmp_path: Path) -> ReIDSplit:
     write_identity_crops(tmp_path / "crops", num_ids=4, num_per=4)
     return load_identity_folders(tmp_path / "crops")
+
+
+def _write_text_as_image(path: Path) -> None:
+    path.write_text("not an image", encoding="utf-8")
+
+
+def _write_broken_png(path: Path) -> None:
+    """Write a PNG whose header is fine and whose second block of pixels has an invalid name."""
+    noise = np.random.default_rng(0).integers(0, 256, size=(256, 256, 3), dtype=np.uint8)  # too much for one block
+    Image.fromarray(noise).save(path)
+    header, first_block, rest = path.read_bytes().split(b"IDAT", 2)
+    path.write_bytes(header + b"IDAT" + first_block + b"\x01\x02\x03\x04" + rest)
+
+
+def _write_oversized_png(path: Path) -> None:
+    """Write a small file with more pixels than Pillow agrees to open."""
+    Image.new("1", (14_000, 14_000)).save(path)
+
+
+def _write_png_with_long_text(path: Path) -> None:
+    """Write an intact PNG with more compressed text than Pillow agrees to unpack."""
+    text = PngInfo()
+    text.add_text("comment", "x" * 2 * 1024 * 1024, zip=True)
+    Image.new("RGB", (32, 64)).save(path, pnginfo=text)
+
+
+def _with_unscored_crop(crops: ReIDSplit, path: Path) -> ReIDSplit:
+    """Add ``path`` as the only crop of person 4, since retrieval scores people with at least 2."""
+    return ReIDSplit(
+        image_paths=[*crops.image_paths, str(path)], pids=np.append(crops.pids, 4), camids=np.append(crops.camids, -1)
+    )
 
 
 def _missing_crops(pids: list[int]) -> ReIDSplit:
@@ -127,12 +168,21 @@ def _set_validation_scores(
     """
     weights_after_epoch: list[dict[str, torch.Tensor]] = []
 
-    def validate(model: ReIDModel, *arguments: object) -> dict[str, float]:
+    def validate(
+        model: ReIDModel,
+        val_data: ReIDSplit,
+        val_gallery: ReIDSplit | None,
+        val_protocol: object,
+        plot_crops: ReIDSplit | None,
+    ) -> tuple[dict[str, float], np.ndarray | None]:
         epoch = len(weights_after_epoch)  # 0 before training, then 1, 2, ...
         weights_after_epoch.append({name: value.clone() for name, value in model._backbone.state_dict().items()})
         if isinstance(scores[epoch], Exception):
             raise scores[epoch]
-        return {f"val/{metric}": scores[epoch], **({} if rank1 is None else {"val/rank1": rank1[epoch]})}
+        # any embeddings for the embeddings plot, which these tests don't look at
+        plot_embeddings = None if plot_crops is None else np.random.default_rng(0).normal(size=(len(plot_crops), 8))
+        metrics = {f"val/{metric}": scores[epoch], **({} if rank1 is None else {"val/rank1": rank1[epoch]})}
+        return metrics, plot_embeddings
 
     monkeypatch.setattr(ReIDModel, "_validate", validate)
     return weights_after_epoch
@@ -462,14 +512,23 @@ class TestValidation:
 
         assert not (tmp_path / "out" / "best").exists()
 
-    def test_validation_leaves_the_training_of_a_seed_unchanged(self, crops: ReIDSplit) -> None:
+    def test_validation_leaves_the_training_of_a_seed_unchanged(self, crops: ReIDSplit, tmp_path: Path) -> None:
         with_validation = _small_module()
         without_validation = copy.deepcopy(with_validation)
 
-        # _HitsProtocol and _RandomLoss both draw from random and numpy, besides torch's draws
+        # _HitsProtocol and _RandomLoss both draw from random and numpy, besides torch's draws. With output_dir,
+        # validation runs evaluate and then embeds the embeddings plot's crops, so this checks both
         settings = {"epochs": 2, "embedding_loss": _RandomLoss()}
-        _train(with_validation, crops, val_data=crops, val_protocol=_HitsProtocol(), checkpoint_metric=None, **settings)
-        _train(without_validation, crops, **settings)
+        _train(
+            with_validation,
+            crops,
+            output_dir=tmp_path / "with_validation",
+            val_data=crops,
+            val_protocol=_HitsProtocol(),
+            checkpoint_metric=None,
+            **settings,
+        )
+        _train(without_validation, crops, output_dir=tmp_path / "without_validation", **settings)
 
         torch.testing.assert_close(
             with_validation._backbone.state_dict(), without_validation._backbone.state_dict(), rtol=0, atol=0
@@ -591,7 +650,7 @@ class TestValidation:
 
 
 class TestOutputDir:
-    """``output_dir`` holds ``last/``, ``best/``, ``metrics.csv`` and ``training_config.json``."""
+    """``output_dir`` holds ``last/``, ``best/``, ``metrics.csv``, ``training_config.json`` and ``embeddings/``."""
 
     def test_last_reloads_as_the_trained_model(self, run: Run) -> None:
         model, _, output_dir = run
@@ -676,13 +735,32 @@ class TestOutputDir:
         assert "Validation failed after epoch 1/2" in caplog.text
 
     @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
-    def test_failed_first_epoch_leaves_folder_free_for_another_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+    def test_failed_first_epoch_leaves_folder_free_for_another_run(
+        self, crops: ReIDSplit, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         with pytest.raises(FileNotFoundError, match="missing/"):
-            _train(_small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops)
+            _train(
+                _small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops, verbose=True
+            )
+        assert capsys.readouterr().out.startswith("before training  val/")  # the scores print before epoch 1 trains
+        assert [path.name for path in (tmp_path / "out").iterdir()] == ["training_config.json"]  # and no embeddings/
 
         _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
 
         assert (tmp_path / "out" / "last").is_dir()
+
+    def test_failed_embeddings_plot_keeps_weights(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("reid.model.save_embeddings_plot", fail)
+
+        with pytest.raises(OSError, match="disk full"):  # at before_training.png, the first plot
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
+
+        assert (tmp_path / "out" / "last" / "weights.safetensors").is_file()
 
     @pytest.mark.parametrize("with_gallery", [False, True])
     def test_training_config_records_the_validation_settings(
@@ -724,7 +802,10 @@ class TestOutputDir:
         assert config["num_crops"] == 8
         assert config["steps_per_epoch"] == 2  # one pass over 8 crops in batches of 2 identities x 2 crops
 
-    @pytest.mark.parametrize("earlier_file", ["last/weights.safetensors", "best/weights.safetensors", "metrics.csv"])
+    @pytest.mark.parametrize(
+        "earlier_file",
+        ["last/weights.safetensors", "best/weights.safetensors", "metrics.csv", "embeddings/epoch_01.png"],
+    )
     def test_rejects_an_output_dir_holding_another_run(
         self, crops: ReIDSplit, tmp_path: Path, earlier_file: str
     ) -> None:
@@ -762,6 +843,153 @@ class TestOutputDir:
         with pytest.raises(ValueError, match="built from your own module Sequential"):
             ReIDModel.from_pretrained(str(tmp_path / "out" / "last"), device="cpu")
 
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_saves_an_embeddings_plot_before_training_and_after_every_epoch(
+        self, crops: ReIDSplit, tmp_path: Path
+    ) -> None:
+        _train(_small_module(), crops, epochs=2, output_dir=tmp_path / "out", val_data=crops)
+
+        saved = sorted(path.name for path in (tmp_path / "out" / "embeddings").iterdir())
+        assert saved == ["before_training.png", "epoch_01.png", "epoch_02.png"]
+
+    def test_verbose_shows_each_embeddings_plot(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 30.0])
+        monkeypatch.setattr("reid.model.show_in_notebook", lambda path: print(path.name))
+
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, verbose=True)
+
+        # The epoch's line, then its plot
+        shown = [line.split("  ")[0] for line in capsys.readouterr().out.splitlines()]
+        assert shown == ["before training", "before_training.png", "epoch 1/1", "epoch_01.png", "best epoch 1"]
+
+    def test_saves_no_embeddings_plot_with_plot_identities_0(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, plot_identities=0)
+
+        assert not (tmp_path / "out" / "embeddings").exists()
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    @pytest.mark.parametrize(
+        ("junk_pids", "plots"),
+        [
+            pytest.param({-1}, ["before_training.png", "epoch_01.png"], id="plots-a-single-crop"),
+            pytest.param({0}, [], id="no-plots-when-everyone-is-junk"),
+        ],
+    )
+    def test_run_with_one_query_crop_finishes(
+        self, crops: ReIDSplit, tmp_path: Path, junk_pids: set[int], plots: list[str]
+    ) -> None:
+        query = ReIDSplit(
+            image_paths=crops.image_paths[:1],
+            pids=crops.pids[:1],  # person 0
+            camids=np.zeros(1, dtype=int),
+            gallery_junk_pids=frozenset(junk_pids),
+        )
+        # From another camera, since retrieval ranks no gallery crop of the query's person and camera. It keeps the
+        # default junk IDs, which are the ones the ranking reads
+        gallery = ReIDSplit(image_paths=crops.image_paths[1:], pids=crops.pids[1:], camids=np.ones(15, dtype=int))
+
+        history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=query, val_gallery=gallery)
+
+        assert [row["epoch"] for row in history] == [0, 1]
+        embeddings_dir = tmp_path / "out" / "embeddings"
+        assert embeddings_dir.exists() == bool(plots)
+        assert sorted(path.name for path in embeddings_dir.glob("*")) == plots
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    @pytest.mark.parametrize(
+        ("write_crop", "reason"),
+        [
+            pytest.param(_write_text_as_image, "cannot identify image file", id="not-an-image"),
+            pytest.param(_write_broken_png, "broken PNG file", id="broken-png"),
+            pytest.param(_write_oversized_png, "exceeds limit", id="oversized"),
+            pytest.param(_write_png_with_long_text, "Decompressed data too large", id="long-text"),
+        ],
+    )
+    def test_skips_plots_of_unreadable_crop_that_is_not_scored(
+        self, crops: ReIDSplit, tmp_path: Path, write_crop: Callable[[Path], None], reason: str
+    ) -> None:
+        write_crop(tmp_path / "unreadable.png")
+        val_data = _with_unscored_crop(crops, tmp_path / "unreadable.png")
+
+        with pytest.warns(UserWarning, match="plot will be skipped") as caught:
+            history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
+
+        skipped = [warning for warning in caught if "plot will be skipped" in str(warning.message)]
+        assert len(skipped) == 2  # before training and after epoch 1
+        for warning in skipped:
+            assert f"its crop {tmp_path / 'unreadable.png'} can't be read" in str(warning.message)
+            assert reason in str(warning.message)
+            assert warning.filename == __file__  # it points at the call of train
+        assert [row["epoch"] for row in history] == [0, 1]
+        assert all("val/map" in row for row in history)
+        assert not (tmp_path / "out" / "embeddings").exists()
+
+    def test_other_failure_while_embedding_the_plot_crops_ends_the_run(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        Image.new("RGB", (32, 64)).save(tmp_path / "readable.png")
+        val_data = _with_unscored_crop(crops, tmp_path / "readable.png")
+        extract = ReIDModel.extract_embeddings_from_paths
+
+        def run_out_of_memory(self: ReIDModel, image_paths: list[str], **kwargs: int) -> np.ndarray:
+            if str(tmp_path / "readable.png") in image_paths:  # only the plot embeds this crop
+                raise RuntimeError("out of memory")
+            return extract(self, image_paths, **kwargs)
+
+        monkeypatch.setattr(ReIDModel, "extract_embeddings_from_paths", run_out_of_memory)
+
+        with pytest.raises(RuntimeError, match="out of memory"):
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
+
+    def test_unreadable_scored_crop_ends_the_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        write_identity_crops(tmp_path / "val", num_ids=2, num_per=2)
+        val_data = load_identity_folders(tmp_path / "val")
+        Path(val_data.image_paths[0]).write_text("not an image")
+
+        with pytest.raises(OSError, match="cannot identify image file"):
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
+
+
+def _marked_epochs(figure: Figure) -> list[set[float]]:
+    """The epochs marked by a dashed vertical line, in each panel of ``figure``."""
+    return [{line.get_xdata()[0] for line in axes.lines if line.get_linestyle() == "--"} for axes in figure.axes]
+
+
+class TestBestEpochMark:
+    """``plot_training_history`` marking the epoch ``train`` saved to ``best/``."""
+
+    def test_marks_the_epoch_train_saved_to_best(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 20.0, 20.0, 10.0])  # epochs 1 and 2 tie, so best/ holds epoch 2
+        _train(_small_module(), crops, epochs=3, val_data=crops, output_dir=tmp_path / "out")
+
+        figure = plot_training_history(tmp_path / "out")
+
+        assert _marked_epochs(figure) == [{2}, {2}, set()]  # losses, validation and learning rate
+
+    def test_marks_by_the_metric_the_run_picked_best_with(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "out"
+        output_dir.mkdir()
+        # rank1 peaks at epoch 1 and mrr at epoch 2
+        (output_dir / "metrics.csv").write_text(
+            "epoch,lr,train/loss,val/rank1,val/mrr\n0,,,50,60\n1,0.0001,2.0,70,75\n2,0.0001,1.0,65,80\n"
+        )
+        (output_dir / "training_config.json").write_text(json.dumps({"checkpoint_metric": "rank1"}))
+
+        figure = plot_training_history(output_dir)
+
+        assert _marked_epochs(figure) == [{1}, {1}, set()]
+
+    def test_marks_nothing_for_a_run_without_validation(self, run: Run) -> None:
+        _, _, output_dir = run
+
+        figure = plot_training_history(output_dir)
+
+        assert _marked_epochs(figure) == [set(), set()]  # losses and learning rate
+
 
 class TestInputGuards:
     """Arguments that can't work raise before any crop is read."""
@@ -784,6 +1012,10 @@ class TestInputGuards:
     def test_batches_need_two_identities_and_two_crops_each(self, argument: str) -> None:
         with pytest.raises(ValueError, match=f"{argument} must be an integer of at least 2"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{argument: 1})
+
+    def test_rejects_a_negative_plot_identities(self) -> None:
+        with pytest.raises(ValueError, match="plot_identities must be an integer of at least 0"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), plot_identities=-1)
 
     def test_rejects_a_scheduler_train_cannot_step(self) -> None:
         with pytest.raises(ValueError, match="lr_scheduler=OneCycleLR can't run in train"):
