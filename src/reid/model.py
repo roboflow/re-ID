@@ -319,9 +319,10 @@ class ReIDModel:
         training. With ``val_data`` and a ``checkpoint_metric``, each epoch that becomes the best is saved to
         ``best/``. With ``val_data``, ``embeddings/`` gets a 2-D plot of the embeddings of ``plot_identities``
         validation people, saved as ``before_training.png``, then ``epoch_01.png`` and so on. With ``val_protocol``'s
-        cosine distance, the embeddings are scaled to unit length first, since cosine compares only their directions. A
-        plot with a crop that can't be read is skipped with a warning, unless validation scores that crop too, which
-        ends the run.
+        cosine distance, the embeddings are scaled to unit length first, since cosine compares only their directions.
+        Each plot fits its own PCA, the two directions its embeddings vary most in, so compare how crops group from one
+        plot to the next, not where they sit. A plot with a crop that can't be read is skipped with a warning, unless
+        validation scores that crop too, which ends the run.
 
         Args:
             train_data: Training crops and their person IDs, for example from ``load_identity_folders``.
