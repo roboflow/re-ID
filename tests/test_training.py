@@ -14,6 +14,7 @@ import json
 import math
 import random
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +61,23 @@ def _small_module() -> ReIDModel:
 def crops(tmp_path: Path) -> ReIDSplit:
     write_identity_crops(tmp_path / "crops", num_ids=4, num_per=4)
     return load_identity_folders(tmp_path / "crops")
+
+
+def _write_text_as_image(path: Path) -> None:
+    path.write_text("not an image", encoding="utf-8")
+
+
+def _write_broken_png(path: Path) -> None:
+    """Write a PNG whose header is fine and whose second block of pixels has an invalid name."""
+    noise = np.random.default_rng(0).integers(0, 256, size=(256, 256, 3), dtype=np.uint8)  # too much for one block
+    Image.fromarray(noise).save(path)
+    header, first_block, rest = path.read_bytes().split(b"IDAT", 2)
+    path.write_bytes(header + b"IDAT" + first_block + b"\x01\x02\x03\x04" + rest)
+
+
+def _write_oversized_png(path: Path) -> None:
+    """Write a small file with more pixels than Pillow agrees to open."""
+    Image.new("1", (14_000, 14_000)).save(path)
 
 
 def _missing_crops(pids: list[int]) -> ReIDSplit:
@@ -865,10 +883,20 @@ class TestOutputDir:
         assert sorted(path.name for path in embeddings_dir.glob("*")) == plots
 
     @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
-    def test_skips_plots_of_unreadable_crop_that_is_not_scored(self, crops: ReIDSplit, tmp_path: Path) -> None:
-        (tmp_path / "corrupt.jpg").write_text("not an image")
+    @pytest.mark.parametrize(
+        ("write_crop", "reason"),
+        [
+            pytest.param(_write_text_as_image, "cannot identify image file", id="not-an-image"),
+            pytest.param(_write_broken_png, "broken PNG file", id="broken-png"),
+            pytest.param(_write_oversized_png, "exceeds limit", id="oversized"),
+        ],
+    )
+    def test_skips_plots_of_unreadable_crop_that_is_not_scored(
+        self, crops: ReIDSplit, tmp_path: Path, write_crop: Callable[[Path], None], reason: str
+    ) -> None:
+        write_crop(tmp_path / "unreadable.png")
         val_data = ReIDSplit(
-            image_paths=[*crops.image_paths, str(tmp_path / "corrupt.jpg")],
+            image_paths=[*crops.image_paths, str(tmp_path / "unreadable.png")],
             pids=np.append(crops.pids, 4),  # person 4 has one crop, and retrieval scores people with at least 2
             camids=np.append(crops.camids, -1),
         )
@@ -879,7 +907,7 @@ class TestOutputDir:
         skipped = [warning for warning in caught if "plot will be skipped" in str(warning.message)]
         assert len(skipped) == 2  # before training and after epoch 1
         for warning in skipped:
-            assert "corrupt.jpg" in str(warning.message)
+            assert reason in str(warning.message)
             assert warning.filename == __file__  # it points at the call of train
         assert [row["epoch"] for row in history] == [0, 1]
         assert all("val/map" in row for row in history)

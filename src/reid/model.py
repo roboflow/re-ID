@@ -663,8 +663,9 @@ class ReIDModel:
                 if plot_crops:  # None without plots, and empty when gallery_junk_pids covers every person
                     try:
                         plot_embeddings = self.extract_embeddings_from_paths(plot_crops.image_paths)
-                    except OSError as error:
-                        # The plot also shows crops that evaluate doesn't read, and those must not end the run
+                    except (OSError, SyntaxError, PILImage.DecompressionBombError) as error:
+                        # The plot also shows crops that evaluate doesn't read, and those must not end the run. Pillow
+                        # raises SyntaxError for a broken PNG and DecompressionBombError for an image it finds too large
                         warnings.warn(
                             f"An embeddings plot will be skipped, since one of its crops can't be read: {error}. "
                             "Replace that file or leave it out of val_data.",

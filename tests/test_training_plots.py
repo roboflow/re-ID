@@ -78,6 +78,42 @@ class TestTrainingHistory:
 
         assert _marked_epochs(figure) == {"losses": marked, "validation": marked, "learning rate": []}
 
+    def test_plots_every_column_by_epoch(self, tmp_path: Path) -> None:
+        output_dir = _write_run(tmp_path / "out", ["0,,,50,60", "1,0.1,2.0,70,75", "2,0.01,1.5,80,"])
+
+        figure = plot_training_history(str(output_dir), checkpoint_metric=None)
+
+        curves = {
+            axes.get_title(): {
+                line.get_label(): (list(line.get_xdata()), list(line.get_ydata())) for line in axes.lines
+            }
+            for axes in figure.axes
+        }
+        assert curves == {  # and no line that marks a best epoch
+            "losses": {"train/loss": ([1, 2], [2.0, 1.5])},
+            "validation": {"val/map": ([0, 1, 2], [50, 70, 80]), "val/rank1": ([0, 1], [60, 75])},
+            "learning rate": {"lr": ([1, 2], [0.1, 0.01])},
+        }
+
+    @pytest.mark.parametrize(
+        ("missing", "message"),
+        [("metrics.csv", "holds no metrics.csv"), ("training_config.json", "training_config.json")],
+    )
+    def test_rejects_a_folder_without_a_file_of_the_run(self, tmp_path: Path, missing: str, message: str) -> None:
+        output_dir = _write_run(tmp_path / "out", ["0,,,50,60", "1,0.1,2.0,70,75"])
+        (output_dir / missing).unlink()
+
+        with pytest.raises(FileNotFoundError, match=message):
+            plot_training_history(output_dir)
+
+    def test_named_metric_needs_no_training_config(self, tmp_path: Path) -> None:
+        output_dir = _write_run(tmp_path / "out", ["0,,,50,60", "1,0.1,2.0,70,75"])
+        (output_dir / "training_config.json").unlink()
+
+        figure = plot_training_history(output_dir, checkpoint_metric="rank1")
+
+        assert _marked_epochs(figure) == {"losses": [1], "validation": [1], "learning rate": []}
+
     @pytest.mark.parametrize(
         ("checkpoint_metric", "best_epoch", "label"), [("auto", 2, "best val/map"), ("rank1", 1, "best val/rank1")]
     )
