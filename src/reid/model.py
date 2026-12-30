@@ -357,7 +357,6 @@ class ReIDModel:
         Raises:
             TypeError: If ``train_data`` is not a ``ReIDSplit``.
             ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
-            ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
                 ``freeze_backbone_epochs`` below 0, or ``identities_per_batch`` or ``crops_per_identity`` below 2. Also
                 if ``train`` can't step ``lr_scheduler`` or it is a ``MultiplicativeLR`` after a warmup,
                 ``lr_scheduler_kwargs`` come without ``lr_scheduler``, ``trainable_when_frozen`` names a module the
