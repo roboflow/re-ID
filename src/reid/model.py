@@ -170,8 +170,9 @@ class ReIDModel:
 
         Args:
             source: Model source (alias, Hub URL, file or folder URL, or local path).
-            architecture: Backbone override; required for bare weight files, and
-                must be the architecture the weights were trained with.
+            architecture: Backbone override; required for bare weight files and for a folder saved from a model built
+                from your own module, which takes a module of that class. It must be the architecture the weights were
+                trained with.
             preprocessing: Preprocessing override.
             device: Compute device (``"auto"`` picks the best available).
 
@@ -181,7 +182,8 @@ class ReIDModel:
         Raises:
             ValueError: If a bare weights file is given without ``architecture``, or the weights cover less of the
                 architecture than required: all of it for a pretrained name or saved model, half for a bare weights
-                file.
+                file. Also if a saved folder records an architecture that is neither a registered name nor
+                ``timm:<name>``, such as your own module's class name, and no ``architecture`` is passed.
         """
         # Resolve the load recipe (architecture, weights, preprocessing, domain
         # warning, and strictness) in one place.
