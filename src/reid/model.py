@@ -83,31 +83,24 @@ def _select_device(device: str) -> torch.device:
     return torch.device(device)
 
 
-def _record_epoch(
-    row: dict[str, float],
-    plot_embeddings: np.ndarray | None,
-    plot_crops: ReIDSplit | None,
-    val_protocol: EvaluationProtocol | None,
-    output_dir: Path | None,
-    epochs: int,
+def _plot_epoch(
+    epoch: int,
+    plot_embeddings: np.ndarray,
+    plot_crops: ReIDSplit,
+    val_protocol: EvaluationProtocol,
+    output_dir: Path,
     verbose: bool,
 ) -> None:
-    """Plot and print an epoch of ``ReIDModel.train``, epoch 0 being the scores before training.
+    """Save the embeddings plot of an epoch of ``ReIDModel.train`` in ``output_dir``, epoch 0 being before training.
 
-    Saves the embeddings plot in ``output_dir`` when there are ``plot_embeddings``, which ``train`` makes only with an
-    ``output_dir``. With ``verbose``, prints the epoch's line and, in a notebook, shows the plot under it. ``train``
-    writes ``metrics.csv`` itself, since the row of epoch 0 waits until the first epoch has trained.
+    With ``verbose``, also shows it in a notebook. ``train`` prints the epoch's line itself, since the plot of epoch 0
+    waits until the first epoch has trained.
     """
-    epoch = row["epoch"]
-    plot_path = None
-    if plot_embeddings is not None:
-        title = "before training" if epoch == 0 else f"epoch {epoch}"
-        plot_path = output_dir / "embeddings" / ("before_training.png" if epoch == 0 else f"epoch_{epoch:02d}.png")
-        save_embeddings_plot(plot_embeddings, plot_crops.pids, val_protocol.distance, title, plot_path)
+    title = "before training" if epoch == 0 else f"epoch {epoch}"
+    plot_path = output_dir / "embeddings" / ("before_training.png" if epoch == 0 else f"epoch_{epoch:02d}.png")
+    save_embeddings_plot(plot_embeddings, plot_crops.pids, val_protocol.distance, title, plot_path)
     if verbose:
-        print(format_epoch_line(row, epochs))
-        if plot_path is not None:
-            show_in_notebook(plot_path)
+        show_in_notebook(plot_path)
 
 
 class ReIDModel:
@@ -320,14 +313,15 @@ class ReIDModel:
         worse on ``val_data``, and a warning says so. Validation doesn't change training's random draws on
         CPU, so a seed trains the same way there with or without it.
 
-        With ``output_dir``, ``train`` writes ``training_config.json`` before the first epoch. After every epoch it
-        saves the model to ``last/`` and adds a row to ``metrics.csv``. With ``val_data``,
-        ``metrics.csv`` starts with a row of the scores before training, written once the first epoch has trained, so
-        the same folder can be used again if that epoch fails. With ``val_data`` and a
-        ``checkpoint_metric``, each epoch that becomes the best is saved to ``best/``. With ``val_data``,
-        ``embeddings/`` gets a 2-D plot of the embeddings of ``plot_identities`` validation people, saved as
-        ``before_training.png``, then ``epoch_01.png`` and so on. With ``val_protocol``'s cosine distance, the
-        embeddings are scaled to unit length first, since cosine compares only their directions.
+        With ``output_dir``, ``train`` writes only ``training_config.json`` until the first epoch has trained, so the
+        same folder can be used again if the run fails before that. After every epoch it saves the model to ``last/``
+        and adds a row to ``metrics.csv``. With ``val_data``, ``metrics.csv`` starts with a row of the scores before
+        training. With ``val_data`` and a ``checkpoint_metric``, each epoch that becomes the best is saved to
+        ``best/``. With ``val_data``, ``embeddings/`` gets a 2-D plot of the embeddings of ``plot_identities``
+        validation people, saved as ``before_training.png``, then ``epoch_01.png`` and so on. With ``val_protocol``'s
+        cosine distance, the embeddings are scaled to unit length first, since cosine compares only their directions. A
+        plot with a crop that can't be read is skipped with a warning, unless validation scores that crop too, which
+        ends the run.
 
         Args:
             train_data: Training crops and their person IDs, for example from ``load_identity_folders``.
@@ -373,7 +367,8 @@ class ReIDModel:
                 run.
             verbose: Show a progress bar with the epoch's mean loss so far, and print one line after each epoch. With
                 ``val_data`` and a ``checkpoint_metric``, also print the best epoch and its score at the end. In a
-                notebook, also show each embeddings plot under its epoch's line as it's saved.
+                notebook, also show each embeddings plot as it's saved, ``before_training.png`` once the first epoch
+                has trained and the others under their epoch's line.
             val_data: Validation crops and their person IDs, scored before training and after every epoch. With
                 ``val_gallery``, the query crops and their person IDs. ``None`` trains without validation.
             val_gallery: Gallery crops and their person IDs, for a validation set that comes with its own query and
@@ -393,7 +388,8 @@ class ReIDModel:
                 epoch's length, and its person gets no output in the classification layer. ``False`` mixes
                 sequences.
             plot_identities: Number of validation people the embeddings plots in ``output_dir/embeddings/`` show,
-                those with the most crops. ``0`` saves no plots.
+                those with the most crops. A plot of more than 20 people has no legend, since it wouldn't fit and
+                many of the colors look alike. ``0`` saves no plots.
 
         Returns:
             One dict per epoch with ``epoch``, ``lr`` (the learning rate the epoch trained at), ``train/loss`` (the
@@ -410,13 +406,13 @@ class ReIDModel:
                 ``freeze_backbone_epochs`` or ``plot_identities`` below 0, or ``identities_per_batch`` or
                 ``crops_per_identity`` below 2. Also if ``train`` can't step ``lr_scheduler``, ``lr_scheduler_kwargs``
                 come without ``lr_scheduler``, ``trainable_when_frozen`` names a module the backbone doesn't have, the
-                augmentations change the crop's size, or ``output_dir`` holds another run's ``last/``, ``best/`` or
-                ``metrics.csv``. Without ``sample_per_sequence``, also if ``train_data`` holds fewer identities than
-                ``identities_per_batch``. With it, also if a crop's path doesn't name its sequence, a person ID has
-                crops in more than one sequence, or no sequence holds 2 identities. With ``val_data``, also if
-                ``checkpoint_metric`` isn't a metric of ``val_protocol``, or is ``"auto"`` with a protocol other than
-                ``RetrievalProtocol`` or ``ReassociationProtocol``, or if the protocol's ``metric_values`` returns
-                other metrics than its ``metric_names``.
+                augmentations change the crop's size, or ``output_dir`` holds another run's ``last/``, ``best/``,
+                ``metrics.csv`` or ``embeddings/``. Without ``sample_per_sequence``, also if ``train_data`` holds
+                fewer identities than ``identities_per_batch``. With it, also if a crop's path doesn't name its
+                sequence, a person ID has crops in more than one sequence, or no sequence holds 2 identities. With
+                ``val_data``, also if ``checkpoint_metric`` isn't a metric of ``val_protocol``, or is ``"auto"`` with a
+                protocol other than ``RetrievalProtocol`` or ``ReassociationProtocol``, or if the protocol's
+                ``metric_values`` returns other metrics than its ``metric_names``.
             Exception: Any error ``evaluate`` raises at a validation ends the run, such as ``FileNotFoundError`` for a
                 missing image or ``ValueError`` for non-finite embeddings after an epoch diverges. A failure after an
                 epoch still writes that epoch's row to ``metrics.csv``, with blank scores.
@@ -542,11 +538,13 @@ class ReIDModel:
 
         # Score the weights before training, recorded with epoch 0 and never picked as the best epoch
         history: list[dict[str, float]] = []
+        plot_embeddings = None
         if val_data is not None:
             start = time.perf_counter()
             scores, plot_embeddings = self._validate(val_data, val_gallery, val_protocol, plot_crops)
             history.append({"epoch": 0, **scores, "time": time.perf_counter() - start})
-            _record_epoch(history[0], plot_embeddings, plot_crops, val_protocol, output_dir, epochs, verbose)
+            if verbose:
+                print(format_epoch_line(history[0], epochs))
 
         # Train, saving last/ and a metrics.csv row after every epoch, and best/ after each epoch that becomes the best
         best_epoch = None
@@ -575,14 +573,16 @@ class ReIDModel:
 
                 # Save last/ before validating, so a crash during validation keeps the epoch's weights
                 if output_dir is not None:
-                    # metrics.csv waits until epoch 1 has trained, so if it fails the same folder can be used again
+                    # The scores and plot from before training wait until epoch 1 has trained, so if it fails the same
+                    # folder can be used again. The plot also waits for last/, so an error in it loses no weights
                     if epoch == 1 and val_data is not None:
                         append_metrics_row(output_dir, history[0], columns)
                     self.save(str(output_dir / "last"), verbose=False)
+                    if epoch == 1 and plot_embeddings is not None:
+                        _plot_epoch(0, plot_embeddings, plot_crops, val_protocol, output_dir, verbose)
 
                 # Score the epoch, and make it the best if no earlier epoch scored higher
                 scores = {}
-                plot_embeddings = None
                 if val_data is not None:
                     try:
                         scores, plot_embeddings = self._validate(val_data, val_gallery, val_protocol, plot_crops)
@@ -603,7 +603,10 @@ class ReIDModel:
                 history.append(row)
                 if output_dir is not None:
                     append_metrics_row(output_dir, row, columns)
-                _record_epoch(row, plot_embeddings, plot_crops, val_protocol, output_dir, epochs, verbose)
+                if verbose:
+                    print(format_epoch_line(row, epochs))
+                if plot_embeddings is not None:
+                    _plot_epoch(epoch, plot_embeddings, plot_crops, val_protocol, output_dir, verbose)
 
             # Name the best epoch, and warn if there is none or the starting weights scored higher than all of them
             if val_data is not None and checkpoint_metric is not None and best_epoch is None:
@@ -642,8 +645,9 @@ class ReIDModel:
     ) -> tuple[dict[str, float], np.ndarray | None]:
         """Score the model with ``evaluate`` in eval mode, and embed ``plot_crops`` for the embeddings plot.
 
-        Returns the metrics named as ``val/`` columns, and the embeddings of ``plot_crops``, ``None`` without them. It
-        doesn't affect the random state of Python's ``random``, numpy or torch on CPU.
+        Returns the metrics named as ``val/`` columns, and the embeddings of ``plot_crops``, ``None`` without any or,
+        with a warning, if one can't be read. It doesn't affect the random state of Python's ``random``, numpy or torch
+        on CPU.
 
         Raises:
             ValueError: If the protocol's ``metric_values`` returns other metrics than its ``metric_names``.
@@ -655,8 +659,17 @@ class ReIDModel:
         try:
             with torch.random.fork_rng(devices=[]):  # devices=[] forks only the CPU generator, which a DataLoader uses
                 result = self.evaluate(val_data, val_gallery, protocol=val_protocol, verbose=False)
-                if plot_crops is not None:
-                    plot_embeddings = self.extract_embeddings_from_paths(plot_crops.image_paths)
+                if plot_crops:  # None without plots, and empty when gallery_junk_pids covers every person
+                    try:
+                        plot_embeddings = self.extract_embeddings_from_paths(plot_crops.image_paths)
+                    except OSError as error:
+                        # The plot also shows crops that evaluate doesn't read, and those must not end the run
+                        warnings.warn(
+                            f"An embeddings plot will be skipped, since one of its crops can't be read: {error}. "
+                            "Replace that file or leave it out of val_data.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
         finally:
             random.setstate(random_state)
             np.random.set_state(numpy_state)
@@ -704,7 +717,8 @@ class ReIDModel:
                 "Load a folder of identity folders with load_identity_folders(root)."
             )
         if output_dir is not None:
-            existing = [name for name in ("last", "best", "metrics.csv") if (output_dir / name).exists()]
+            outputs = ("last", "best", "metrics.csv", "embeddings")
+            existing = [name for name in outputs if (output_dir / name).exists()]
             if existing:
                 raise ValueError(
                     f"output_dir {output_dir} already holds {' and '.join(existing)} from another run. "

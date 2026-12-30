@@ -702,13 +702,32 @@ class TestOutputDir:
         assert "Validation failed after epoch 1/2" in caplog.text
 
     @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
-    def test_failed_first_epoch_leaves_folder_free_for_another_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+    def test_failed_first_epoch_leaves_folder_free_for_another_run(
+        self, crops: ReIDSplit, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         with pytest.raises(FileNotFoundError, match="missing/"):
-            _train(_small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops)
+            _train(
+                _small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops, verbose=True
+            )
+        assert capsys.readouterr().out.startswith("before training  val/")  # the scores print before epoch 1 trains
+        assert [path.name for path in (tmp_path / "out").iterdir()] == ["training_config.json"]  # and no embeddings/
 
         _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
 
         assert (tmp_path / "out" / "last").is_dir()
+
+    def test_failed_embeddings_plot_keeps_weights(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("reid.model.save_embeddings_plot", fail)
+
+        with pytest.raises(OSError, match="disk full"):  # at before_training.png, the first plot
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
+
+        assert (tmp_path / "out" / "last" / "weights.safetensors").is_file()
 
     @pytest.mark.parametrize("with_gallery", [False, True])
     def test_training_config_records_the_validation_settings(
@@ -750,7 +769,10 @@ class TestOutputDir:
         assert config["num_crops"] == 8
         assert config["steps_per_epoch"] == 2  # one pass over 8 crops in batches of 2 identities x 2 crops
 
-    @pytest.mark.parametrize("earlier_file", ["last/weights.safetensors", "best/weights.safetensors", "metrics.csv"])
+    @pytest.mark.parametrize(
+        "earlier_file",
+        ["last/weights.safetensors", "best/weights.safetensors", "metrics.csv", "embeddings/epoch_01.png"],
+    )
     def test_rejects_an_output_dir_holding_another_run(
         self, crops: ReIDSplit, tmp_path: Path, earlier_file: str
     ) -> None:
@@ -797,10 +819,79 @@ class TestOutputDir:
         saved = sorted(path.name for path in (tmp_path / "out" / "embeddings").iterdir())
         assert saved == ["before_training.png", "epoch_01.png", "epoch_02.png"]
 
+    def test_verbose_shows_each_embeddings_plot(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 30.0])
+        monkeypatch.setattr("reid.model.show_in_notebook", lambda path: print(path.name))
+
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, verbose=True)
+
+        # The epoch's line, then its plot
+        shown = [line.split("  ")[0] for line in capsys.readouterr().out.splitlines()]
+        assert shown == ["before training", "before_training.png", "epoch 1/1", "epoch_01.png", "best epoch 1"]
+
     def test_saves_no_embeddings_plot_with_plot_identities_0(self, crops: ReIDSplit, tmp_path: Path) -> None:
         _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, plot_identities=0)
 
         assert not (tmp_path / "out" / "embeddings").exists()
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    @pytest.mark.parametrize(
+        ("junk_pids", "plots"),
+        [
+            pytest.param({-1}, ["before_training.png", "epoch_01.png"], id="plots-a-single-crop"),
+            pytest.param({0}, [], id="no-plots-when-everyone-is-junk"),
+        ],
+    )
+    def test_run_with_one_query_crop_finishes(
+        self, crops: ReIDSplit, tmp_path: Path, junk_pids: set[int], plots: list[str]
+    ) -> None:
+        query = ReIDSplit(
+            image_paths=crops.image_paths[:1],
+            pids=crops.pids[:1],  # person 0
+            camids=np.zeros(1, dtype=int),
+            gallery_junk_pids=frozenset(junk_pids),
+        )
+        # From another camera, since retrieval ranks no gallery crop of the query's person and camera. It keeps the
+        # default junk IDs, which are the ones the ranking reads
+        gallery = ReIDSplit(image_paths=crops.image_paths[1:], pids=crops.pids[1:], camids=np.ones(15, dtype=int))
+
+        history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=query, val_gallery=gallery)
+
+        assert [row["epoch"] for row in history] == [0, 1]
+        embeddings_dir = tmp_path / "out" / "embeddings"
+        assert embeddings_dir.exists() == bool(plots)
+        assert sorted(path.name for path in embeddings_dir.glob("*")) == plots
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_skips_plots_of_unreadable_crop_that_is_not_scored(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        (tmp_path / "corrupt.jpg").write_text("not an image")
+        val_data = ReIDSplit(
+            image_paths=[*crops.image_paths, str(tmp_path / "corrupt.jpg")],
+            pids=np.append(crops.pids, 4),  # person 4 has one crop, and retrieval scores people with at least 2
+            camids=np.append(crops.camids, -1),
+        )
+
+        with pytest.warns(UserWarning, match="plot will be skipped") as caught:
+            history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
+
+        skipped = [warning for warning in caught if "plot will be skipped" in str(warning.message)]
+        assert len(skipped) == 2  # before training and after epoch 1
+        for warning in skipped:
+            assert "corrupt.jpg" in str(warning.message)
+            assert warning.filename == __file__  # it points at the call of train
+        assert [row["epoch"] for row in history] == [0, 1]
+        assert all("val/map" in row for row in history)
+        assert not (tmp_path / "out" / "embeddings").exists()
+
+    def test_unreadable_scored_crop_ends_the_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        write_identity_crops(tmp_path / "val", num_ids=2, num_per=2)
+        val_data = load_identity_folders(tmp_path / "val")
+        Path(val_data.image_paths[0]).write_text("not an image")
+
+        with pytest.raises(OSError, match="cannot identify image file"):
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
 
 
 def _marked_epochs(figure: Figure) -> list[set[float]]:

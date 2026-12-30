@@ -66,18 +66,22 @@ def plot_training_history(
         else:
             checkpoint_metric = None
 
-    # The columns each panel plots, top to bottom, read from the last row, which holds every column
-    columns = list(history[-1])
+    # The columns each panel plots, top to bottom, read from every row, since a run whose validation failed ends on a
+    # row without scores
+    columns = list(dict.fromkeys(name for row in history for name in row))
     curves_by_panel = {"losses": [name for name in columns if name.startswith("train/")]}
     if any(name.startswith("val/") for name in columns):
         curves_by_panel["validation"] = [name for name in columns if name.startswith("val/")]
     curves_by_panel["learning rate"] = ["lr"]
 
-    # The epoch train saved to best/, the highest score after training, a tie going to the later epoch
+    # The epoch train saved to best/, the highest score after training, a tie going to the later epoch. A run that
+    # stopped before it scored a trained epoch has none
     best_epoch = None
     if checkpoint_metric is not None:
-        trained = [row for row in history if row["epoch"] > 0]
-        best_epoch = max(trained, key=lambda row: (row[f"val/{checkpoint_metric}"], row["epoch"]))["epoch"]
+        metric = f"val/{checkpoint_metric}"
+        scored = [row for row in history if row["epoch"] > 0 and metric in row]
+        if scored:
+            best_epoch = max(scored, key=lambda row: (row[metric], row["epoch"]))["epoch"]
 
     # One panel per group, sharing the epoch axis
     figure, panels = plt.subplots(
@@ -138,7 +142,8 @@ def select_embeddings_plot_crops(val_data: ReIDSplit, num_people: int) -> ReIDSp
 def save_embeddings_plot(embeddings: np.ndarray, pids: np.ndarray, distance: str, title: str, path: Path) -> None:
     """Save a scatter plot of ``embeddings`` projected onto their 2 principal components, one color per person.
 
-    With the cosine distance, the embeddings are scaled to unit length first.
+    With the cosine distance, the embeddings are scaled to unit length first. A legend names the people if there are 20
+    or fewer.
 
     Args:
         embeddings: One embedding per crop, shape ``(N, D)``.
@@ -168,7 +173,8 @@ def save_embeddings_plot(embeddings: np.ndarray, pids: np.ndarray, distance: str
     axes.set_title(title)
     axes.set_xlabel("principal component 1")
     axes.set_ylabel("principal component 2")
-    axes.legend(title="person ID", loc="center left", bbox_to_anchor=(1, 0.5))
+    if len(people) <= 20:  # above, the legend outgrows the figure and turbo's neighbouring colors look alike
+        axes.legend(title="person ID", loc="center left", bbox_to_anchor=(1, 0.5))
     path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(path)
 
@@ -183,13 +189,17 @@ def show_in_notebook(path: Path) -> None:
 
 
 def _project_with_pca(embeddings: np.ndarray) -> np.ndarray:
-    """Project ``embeddings`` onto their 2 principal components, and return the ``(N, 2)`` coordinates."""
+    """Project ``embeddings`` onto their 2 principal components, and return the ``(N, 2)`` coordinates.
+
+    A single crop, or embeddings of one number, have only 1 component, and their second coordinate is 0.
+    """
     centred = embeddings - embeddings.mean(axis=0)
     _, _, components = np.linalg.svd(centred, full_matrices=False)
     components = components[:2]
 
     # Make the largest entry of each component positive, as scikit-learn's svd_flip does, so a component and its
     # negative, which fit equally well, always give the same picture
-    largest_entries = components[np.arange(2), np.abs(components).argmax(axis=1)]
+    largest_entries = components[np.arange(len(components)), np.abs(components).argmax(axis=1)]
     components = components * np.sign(largest_entries)[:, np.newaxis]
-    return centred @ components.T
+    points = centred @ components.T
+    return np.pad(points, ((0, 0), (0, 2 - points.shape[1])))
