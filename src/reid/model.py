@@ -333,7 +333,8 @@ class ReIDModel:
             embedding_loss_weight: Weight of ``embedding_loss`` in the total. ``0`` trains without it.
             augmentations: ``torchvision.transforms`` objects, run in order on the resized crop. ``RandomErasing``
                 runs after normalisation, since it works on tensors. ``()`` turns augmentation off.
-            num_workers: Processes that load and augment crops. ``0`` does it in the main process.
+            num_workers: Processes that load and augment training crops. ``0`` does it in the main process, where
+                validation crops are always loaded.
             mixed_precision: Train in mixed precision, running most operations in float16 instead of float32, which
                 is faster and uses less memory. It runs only on CUDA and has no effect on other devices.
             seed: Seed for Python's ``random``, numpy and torch. On CPU, the same call on the same weights repeats the
