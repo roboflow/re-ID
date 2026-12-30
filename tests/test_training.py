@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import csv
 import json
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,7 +20,16 @@ import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
-from torch.optim.lr_scheduler import LRScheduler, MultiplicativeLR, OneCycleLR, StepLR
+from torch.optim.lr_scheduler import (
+    ChainedScheduler,
+    CyclicLR,
+    LRScheduler,
+    MultiplicativeLR,
+    OneCycleLR,
+    ReduceLROnPlateau,
+    SequentialLR,
+    StepLR,
+)
 from torchvision.transforms import CenterCrop
 
 from reid import ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
@@ -37,6 +47,10 @@ def _osnet() -> ReIDModel:
 def _small_backbone() -> nn.Sequential:
     """One convolution with an 8-number embedding and no ``trainable_when_frozen``."""
     return nn.Sequential(nn.Conv2d(3, 8, 3), nn.BatchNorm2d(8), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+
+class _OtherSequential(nn.Sequential):
+    """A module class of another name than ``nn.Sequential``, built from the same layers."""
 
 
 def _tied_backbone() -> nn.Sequential:
@@ -66,7 +80,7 @@ def _missing_crops(pids: list[int]) -> ReIDSplit:
     """A split whose images don't exist, so a check that runs after loading fails differently."""
     return ReIDSplit(
         image_paths=[f"missing/{index}.jpg" for index in range(len(pids))],
-        pids=np.array(pids),
+        pids=np.array(pids, dtype=int),
         camids=np.zeros(len(pids), dtype=int),
     )
 
@@ -98,6 +112,18 @@ def run(tmp_path_factory: pytest.TempPathFactory) -> Run:
         model, load_identity_folders(root / "crops"), epochs=2, steps_per_epoch=None, output_dir=root / "out"
     )
     return model, history, root / "out"
+
+
+class _CountingAugmentation(nn.Module):
+    """An augmentation that counts its calls and returns the crop unchanged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, image: Image.Image) -> Image.Image:
+        self.calls += 1
+        return image
 
 
 class _CachingBackbone(nn.Module):
@@ -301,6 +327,13 @@ class TestTraining:
 
         assert not torch.equal(weight_before, backbone.features[0].weight)
 
+    def test_augments_every_crop_it_trains_on(self, crops: ReIDSplit) -> None:
+        augmentation = _CountingAugmentation()
+
+        _train(_small_module(), crops, epochs=2, augmentations=[augmentation])
+
+        assert augmentation.calls == 9  # 2 epochs x 1 batch x 4 crops, and 1 probe of the crop size before training
+
     def test_skips_junk_images_with_a_warning(self, crops: ReIDSplit, tmp_path: Path) -> None:
         with_junk = ReIDSplit(
             image_paths=[*crops.image_paths, "missing/junk-0.jpg", "missing/junk-1.jpg"],  # loading one would raise
@@ -442,6 +475,47 @@ class TestOutputDir:
         for name, value in model._backbone.state_dict().items():
             assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
 
+    def test_a_save_that_fails_part_way_leaves_the_earlier_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        model = _small_module()
+        model.save(str(tmp_path / "out"))
+        earlier = {path.name: path.read_bytes() for path in (tmp_path / "out").iterdir()}
+        with torch.no_grad():
+            model._backbone[0].weight += 1  # so the second save has other weights to write
+
+        def fail(*args: object, **kwargs: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("reid.model.save_model_config", fail)  # called after the weights are written
+        with pytest.raises(OSError, match="disk full"):
+            model.save(str(tmp_path / "out"))
+
+        assert {path.name: path.read_bytes() for path in (tmp_path / "out").iterdir()} == earlier
+
+    @pytest.mark.filterwarnings("ignore:Partial load")
+    def test_a_module_of_the_recorded_class_must_match_every_weight(self, tmp_path: Path) -> None:
+        _small_module().save(str(tmp_path))
+        larger = nn.Sequential(*_small_backbone(), nn.Linear(8, 8))  # the file holds 7 of its 9 tensors
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="Overriding architecture")
+            with pytest.raises(ValueError, match=r"matched only 7 of 9 weight tensors \(required >= 100%\)"):
+                ReIDModel.from_pretrained(str(tmp_path), architecture=larger, device="cpu")
+
+    @pytest.mark.filterwarnings("ignore:Partial load")
+    def test_a_module_of_another_class_overrides_the_recorded_one(self, tmp_path: Path) -> None:
+        saved = _small_module()
+        saved.save(str(tmp_path))
+        larger = _OtherSequential(*_small_backbone(), nn.Linear(8, 8))
+
+        with pytest.warns(UserWarning, match="Overriding architecture 'Sequential'"):
+            reloaded = ReIDModel.from_pretrained(str(tmp_path), architecture=larger, device="cpu")
+
+        # an override needs only half of the weights, so the file's tensors load beside the extra layer
+        for name, value in saved._backbone.state_dict().items():
+            assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
+
     def test_metrics_csv_holds_the_history(self, run: Run) -> None:
         _, history, output_dir = run
 
@@ -534,24 +608,38 @@ class TestInputGuards:
 
     @pytest.mark.filterwarnings("ignore:Skipping 2 of the 8 images")
     @pytest.mark.parametrize(
-        "pids",
+        "pids, found",
         [
-            pytest.param([0, 0, 1, 1, 2, 2], id="too-few"),
-            pytest.param([0, 0, 1, 1, 2, 2, -1, -1], id="too-few-once-junk-is-skipped"),
+            pytest.param([0, 0, 1, 1, 2, 2], 3, id="too-few"),
+            pytest.param([0, 0, 1, 1, 2, 2, -1, -1], 3, id="too-few-once-junk-is-skipped"),
+            pytest.param([], 0, id="empty-split"),
         ],
     )
-    def test_rejects_fewer_identities_than_identities_per_batch(self, pids: list[int]) -> None:
-        with pytest.raises(ValueError, match="identities_per_batch=4 needs at least 4 identities.*got 3"):
+    def test_rejects_fewer_identities_than_identities_per_batch(self, pids: list[int], found: int) -> None:
+        with pytest.raises(ValueError, match=f"identities_per_batch=4 needs at least 4 identities.*got {found}"):
             _train(_osnet(), _missing_crops(pids), identities_per_batch=4)
 
-    @pytest.mark.parametrize("argument", ["identities_per_batch", "crops_per_identity"])
-    def test_batches_need_two_identities_and_two_crops_each(self, argument: str) -> None:
-        with pytest.raises(ValueError, match=f"{argument} must be an integer of at least 2"):
-            _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{argument: 1})
+    @pytest.mark.parametrize(
+        "argument, value, expected",
+        [
+            ("identities_per_batch", 1, "an integer of at least 2"),
+            ("crops_per_identity", 1, "an integer of at least 2"),
+            ("epochs", 0, "a positive integer"),
+            ("steps_per_epoch", 0, "a positive integer"),
+            ("warmup_epochs", -1, "an integer of at least 0"),
+            ("freeze_backbone_epochs", -1, "an integer of at least 0"),
+        ],
+    )
+    def test_rejects_a_count_below_its_minimum(self, argument: str, value: int, expected: str) -> None:
+        with pytest.raises(ValueError, match=f"{argument} must be {expected}"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{argument: value})
 
-    def test_rejects_a_scheduler_train_cannot_step(self) -> None:
-        with pytest.raises(ValueError, match="lr_scheduler=OneCycleLR can't run in train"):
-            _train(_osnet(), _missing_crops([0, 0, 1, 1]), lr_scheduler=OneCycleLR)
+    @pytest.mark.parametrize(
+        "lr_scheduler", [OneCycleLR, ReduceLROnPlateau, CyclicLR, ChainedScheduler, SequentialLR]
+    )
+    def test_rejects_a_scheduler_train_cannot_step(self, lr_scheduler: type) -> None:
+        with pytest.raises(ValueError, match=f"lr_scheduler={lr_scheduler.__name__} can't run in train"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), lr_scheduler=lr_scheduler)
 
     @pytest.mark.parametrize(
         "lr_scheduler",
