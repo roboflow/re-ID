@@ -634,9 +634,7 @@ class TestInputGuards:
         with pytest.raises(ValueError, match=f"{argument} must be {expected}"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{argument: value})
 
-    @pytest.mark.parametrize(
-        "lr_scheduler", [OneCycleLR, ReduceLROnPlateau, CyclicLR, ChainedScheduler, SequentialLR]
-    )
+    @pytest.mark.parametrize("lr_scheduler", [OneCycleLR, ReduceLROnPlateau, CyclicLR, ChainedScheduler, SequentialLR])
     def test_rejects_a_scheduler_train_cannot_step(self, lr_scheduler: type) -> None:
         with pytest.raises(ValueError, match=f"lr_scheduler={lr_scheduler.__name__} can't run in train"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), lr_scheduler=lr_scheduler)

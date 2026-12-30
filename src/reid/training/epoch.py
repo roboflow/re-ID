@@ -66,9 +66,7 @@ def train_one_epoch(
             scores = head(embeddings)
             # A loss with weight 0 is not called. Its zero stays tied to the graph, so backward() works even when the
             # other loss reaches no trainable parameter, as the embedding loss does with a frozen backbone.
-            classification = (
-                classification_loss(scores, labels) if classification_loss_weight else (scores * 0).sum()
-            )
+            classification = classification_loss(scores, labels) if classification_loss_weight else (scores * 0).sum()
             embedding = embedding_loss(embeddings, labels) if embedding_loss_weight else (embeddings * 0).sum()
             loss = classification_loss_weight * classification + embedding_loss_weight * embedding
         scaler.scale(loss).backward()
