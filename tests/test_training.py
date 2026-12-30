@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import csv
 import json
+import math
+import random
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,8 @@ from torchvision.transforms import CenterCrop
 from reid import ReassociationProtocol, ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
 from reid.architectures import build_architecture
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE
+from reid.eval import EvaluationProtocol, RetrievalProtocol
+from reid.eval.metrics import ReIDMetrics
 
 from .crop_images import write_identity_crops, write_mot_crop
 
@@ -109,22 +113,57 @@ class _ConstantLoss(nn.Module):
 
 
 def _set_validation_scores(
-    monkeypatch: pytest.MonkeyPatch, scores: list[float], metric: str = "map"
+    monkeypatch: pytest.MonkeyPatch, scores: list[float | Exception], metric: str = "map"
 ) -> list[dict[str, torch.Tensor]]:
     """Make ``train``'s validations return ``scores`` in order, so a test decides which epoch scores best.
 
-    ``scores[0]`` is the score before training and ``scores[e]`` the score after epoch ``e``. Returns the list of the
-    model's weights at each validation, filled in as ``train`` runs and indexed the same way.
+    ``scores[0]`` is the score before training and ``scores[e]`` the score after epoch ``e``. An exception in place of
+    a score is raised. Returns the list of the model's weights at each validation, filled in as ``train`` runs and
+    indexed the same way.
     """
     weights_after_epoch: list[dict[str, torch.Tensor]] = []
 
     def validate(model: ReIDModel, *arguments: object) -> dict[str, float]:
         epoch = len(weights_after_epoch)  # 0 before training, then 1, 2, ...
         weights_after_epoch.append({name: value.clone() for name, value in model._backbone.state_dict().items()})
+        if isinstance(scores[epoch], Exception):
+            raise scores[epoch]
         return {f"val/{metric}": scores[epoch]}
 
     monkeypatch.setattr(ReIDModel, "_validate", validate)
     return weights_after_epoch
+
+
+class _RandomLoss(nn.Module):
+    """A loss scaled by a draw from ``random`` and one from numpy, so a change in either state changes training."""
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return outputs.pow(2).sum() * random.random() * np.random.rand()
+
+
+class _HitsProtocol(EvaluationProtocol):
+    """A protocol of its own that reports one metric, ``hits``, and draws from ``random`` and numpy."""
+
+    metric_names = ("hits",)
+
+    def _build_query_gallery(
+        self, data: ReIDSplit, gallery: ReIDSplit | None = None
+    ) -> tuple[ReIDSplit, ReIDSplit, np.ndarray | None, dict]:
+        random.random()
+        np.random.rand()
+        return RetrievalProtocol()._build_query_gallery(data, gallery)
+
+    def metric_values(self, metrics: ReIDMetrics) -> dict[str, float]:
+        return {"hits": metrics.rank1}
+
+
+class _Rank1Retrieval(RetrievalProtocol):
+    """Retrieval without ``map``, the metric ``"auto"`` means for retrieval."""
+
+    metric_names = ("rank1",)
+
+    def metric_values(self, metrics: ReIDMetrics) -> dict[str, float]:
+        return {"rank1": metrics.rank1}
 
 
 class _RecordingLoss(_ConstantLoss):
@@ -409,12 +448,48 @@ class TestValidation:
         with_validation = _small_module()
         without_validation = copy.deepcopy(with_validation)
 
-        _train(with_validation, crops, epochs=2, val_data=crops)
-        _train(without_validation, crops, epochs=2)
+        # _HitsProtocol and _RandomLoss both draw from random and numpy, besides torch's draws
+        settings = {"epochs": 2, "embedding_loss": _RandomLoss()}
+        _train(with_validation, crops, val_data=crops, val_protocol=_HitsProtocol(), checkpoint_metric=None, **settings)
+        _train(without_validation, crops, **settings)
 
         torch.testing.assert_close(
             with_validation._backbone.state_dict(), without_validation._backbone.state_dict(), rtol=0, atol=0
         )
+
+    def test_warns_when_no_epoch_has_comparable_score(
+        self,
+        crops: ReIDSplit,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, math.nan])
+
+        with pytest.warns(UserWarning, match="val/map was NaN after every epoch, .* best/ was not written") as caught:
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, verbose=True)
+
+        assert len(caught) == 1  # and none that names a best epoch
+        assert "saved in best/" not in capsys.readouterr().out
+        assert not (tmp_path / "out" / "best").exists()
+
+    def test_rejects_protocol_that_returns_other_metrics_than_it_names(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_HitsProtocol, "metric_names", ("hits", "misses"))
+
+        with pytest.raises(ValueError, match="_HitsProtocol.metric_values returned hits, .* are hits, misses"):
+            _train(
+                _small_module(),
+                crops,
+                output_dir=tmp_path / "out",
+                val_data=crops,
+                val_protocol=_HitsProtocol(),
+                checkpoint_metric="hits",
+            )
+
+        assert not (tmp_path / "out" / "last").exists()  # found before training
+        assert not (tmp_path / "out" / "metrics.csv").exists()
 
     def test_warns_that_validation_arguments_without_val_data_are_ignored(self, crops: ReIDSplit) -> None:
         with pytest.warns(UserWarning, match="val_protocol and checkpoint_metric will be ignored without val_data"):
@@ -448,6 +523,7 @@ class TestOutputDir:
         assert config == {
             "architecture": "osnet_x0_25",
             "val_protocol": None,  # a run without val_data
+            "val_gallery": None,
             "checkpoint_metric": None,
             "epochs": 2,
             "steps_per_epoch": 4,  # one pass over 16 crops in batches of 2 identities x 2 crops
@@ -488,8 +564,34 @@ class TestOutputDir:
         # the row before training has no lr or losses, yet the header lists them for the epochs after it
         assert header == list(history[1].keys())
 
+    def test_failed_validation_keeps_losses_of_its_epoch(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, RuntimeError("no scores")])
+
+        with pytest.raises(RuntimeError, match="no scores"):
+            _train(_small_module(), crops, epochs=2, output_dir=tmp_path / "out", val_data=crops)
+
+        with (tmp_path / "out" / "metrics.csv").open(encoding="utf-8") as file:
+            before_training, first_epoch = csv.DictReader(file)
+        assert before_training["epoch"] == "0"
+        assert first_epoch["epoch"] == "1"
+        assert float(first_epoch["train/loss"]) > 0
+        assert first_epoch["val/map"] == ""
+        assert "Validation failed after epoch 1/2" in caplog.text
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_failed_first_epoch_leaves_folder_free_for_another_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError, match="missing/"):
+            _train(_small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops)
+
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
+
+        assert (tmp_path / "out" / "last").is_dir()
+
+    @pytest.mark.parametrize("with_gallery", [False, True])
     def test_training_config_records_the_validation_settings(
-        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_gallery: bool
     ) -> None:
         _set_validation_scores(monkeypatch, [5.0, 10.0], metric="mrr")
 
@@ -498,11 +600,13 @@ class TestOutputDir:
             crops,
             output_dir=tmp_path / "out",
             val_data=crops,
+            val_gallery=crops if with_gallery else None,
             val_protocol=ReassociationProtocol(gap_frames=10),
         )
 
         config = json.loads((tmp_path / "out" / "training_config.json").read_text())
         assert config["val_protocol"] == "ReassociationProtocol(gap_frames=10, query_stride=60, distance='cosine')"
+        assert config["val_gallery"] is with_gallery
         assert config["checkpoint_metric"] == "mrr"  # what "auto" means for re-association
 
     def test_training_config_leaves_out_the_crops_of_a_single_identity_sequence(self, tmp_path: Path) -> None:
@@ -618,10 +722,23 @@ class TestInputGuards:
                 val_protocol=ReassociationProtocol,  # the class, without parentheses
             )
 
-    def test_rejects_a_checkpoint_metric_the_protocol_does_not_report(self) -> None:
-        with pytest.raises(ValueError, match="checkpoint_metric='mAP' isn't a metric of RetrievalProtocol"):
+    @pytest.mark.parametrize(
+        ("val_protocol", "checkpoint_metric", "message"),
+        [
+            (RetrievalProtocol(), "mAP", "checkpoint_metric='mAP' isn't a metric of RetrievalProtocol"),
+            (_Rank1Retrieval(), "auto", "checkpoint_metric='map' isn't a metric of _Rank1Retrieval"),
+        ],
+    )
+    def test_rejects_a_checkpoint_metric_the_protocol_does_not_report(
+        self, val_protocol: EvaluationProtocol, checkpoint_metric: str, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
             _train(
-                _osnet(), _missing_crops([0, 0, 1, 1]), val_data=_missing_crops([0, 0, 1, 1]), checkpoint_metric="mAP"
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                val_data=_missing_crops([0, 0, 1, 1]),
+                val_protocol=val_protocol,
+                checkpoint_metric=checkpoint_metric,
             )
 
     def test_rejects_crops_not_named_by_sequence_with_sample_per_sequence(self) -> None:

@@ -293,7 +293,8 @@ class ReIDModel:
 
         With ``output_dir``, ``train`` writes ``training_config.json`` before the first epoch. After every epoch it
         saves the model to ``last/`` and adds a row to ``metrics.csv``. With ``val_data``,
-        ``metrics.csv`` starts with a row of the scores before training. With ``val_data`` and a
+        ``metrics.csv`` starts with a row of the scores before training, written once the first epoch has trained, so
+        the same folder can be used again if that epoch fails. With ``val_data`` and a
         ``checkpoint_metric``, each epoch that becomes the best is saved to ``best/``.
 
         Args:
@@ -378,12 +379,21 @@ class ReIDModel:
                 With it, also if a crop's path doesn't name its sequence, a person ID has crops in more than one
                 sequence, or no sequence holds 2 identities. With ``val_data``, also if ``checkpoint_metric`` isn't a
                 metric of ``val_protocol``, or is ``"auto"`` with a protocol other than ``RetrievalProtocol`` or
-                ``ReassociationProtocol``, or if ``evaluate`` raises at any validation, such as on non-finite
-                embeddings after an epoch diverges, which ends the run.
+                ``ReassociationProtocol``, or if the protocol's ``metric_values`` returns other metrics than its
+                ``metric_names``.
+            Exception: Any error ``evaluate`` raises at a validation ends the run, such as ``FileNotFoundError`` for a
+                missing image or ``ValueError`` for non-finite embeddings after an epoch diverges. A failure after an
+                epoch still writes that epoch's row to ``metrics.csv``, with blank scores.
         """
-        # Validate with RetrievalProtocol unless told otherwise
-        if val_data is not None and val_protocol is None:
-            val_protocol = RetrievalProtocol()
+        # Validate with RetrievalProtocol unless told otherwise, and pick the epoch by mAP for retrieval or MRR for
+        # re-association when checkpoint_metric is "auto", so the check below sees the metric's name
+        if val_data is not None:
+            if val_protocol is None:
+                val_protocol = RetrievalProtocol()
+            if checkpoint_metric == "auto" and isinstance(val_protocol, RetrievalProtocol):
+                checkpoint_metric = "map"
+            elif checkpoint_metric == "auto" and isinstance(val_protocol, ReassociationProtocol):
+                checkpoint_metric = "mrr"
 
         # Check the arguments and the augmentations' crop size before any work
         if output_dir is not None:
@@ -406,10 +416,6 @@ class ReIDModel:
             sample_per_sequence=sample_per_sequence,
         )
         transform = build_train_transform(self._preprocessing, augmentations)
-
-        # Pick the epoch by mAP for retrieval or MRR for re-association when checkpoint_metric is "auto"
-        if val_data is not None and checkpoint_metric == "auto":
-            checkpoint_metric = "map" if isinstance(val_protocol, RetrievalProtocol) else "mrr"
 
         # Seed torch for the augmentations and the new head, and random and numpy for transforms that use them
         random.seed(seed)
@@ -457,6 +463,8 @@ class ReIDModel:
             config = {
                 "architecture": self._architecture_name,
                 "val_protocol": None if val_data is None else repr(val_protocol),
+                # With a val_gallery, val_protocol splits nothing, so its settings for the split aren't used
+                "val_gallery": None if val_data is None else val_gallery is not None,
                 "checkpoint_metric": None if val_data is None else checkpoint_metric,
                 "epochs": epochs,
                 "steps_per_epoch": num_batches,
@@ -496,8 +504,6 @@ class ReIDModel:
             start = time.perf_counter()
             scores = self._validate(val_data, val_gallery, val_protocol)
             history.append({"epoch": 0, **scores, "time": time.perf_counter() - start})
-            if output_dir is not None:
-                append_metrics_row(output_dir, history[0], columns)
             if verbose:
                 print(format_epoch_line(history[0], epochs))
 
@@ -528,12 +534,23 @@ class ReIDModel:
 
                 # Save last/ before validating, so a crash during validation keeps the epoch's weights
                 if output_dir is not None:
+                    # Nothing is written before epoch 1 has trained, so if it fails the same folder can be used again
+                    if epoch == 1 and val_data is not None:
+                        append_metrics_row(output_dir, history[0], columns)
                     self.save(str(output_dir / "last"), verbose=False)
 
                 # Score the epoch, and make it the best if no earlier epoch scored higher
                 scores = {}
                 if val_data is not None:
-                    scores = self._validate(val_data, val_gallery, val_protocol)
+                    try:
+                        scores = self._validate(val_data, val_gallery, val_protocol)
+                    except Exception:
+                        # Keep the epoch's losses, with blank scores, before the error ends the run
+                        row = {"epoch": epoch, "lr": lr_this_epoch, **losses, "time": time.perf_counter() - start}
+                        if output_dir is not None:
+                            append_metrics_row(output_dir, row, columns)
+                        logger.error("Validation failed after %s", format_epoch_line(row, epochs))
+                        raise
                     if checkpoint_metric is not None and scores[f"val/{checkpoint_metric}"] >= best_score:
                         best_epoch = epoch
                         best_score = scores[f"val/{checkpoint_metric}"]
@@ -547,8 +564,15 @@ class ReIDModel:
                 if verbose:
                     print(format_epoch_line(row, epochs))
 
-            # Name the best epoch, and warn if the starting weights scored higher than every trained epoch
-            if val_data is not None and checkpoint_metric is not None:
+            # Name the best epoch, and warn if there is none or the starting weights scored higher than all of them
+            if val_data is not None and checkpoint_metric is not None and best_epoch is None:
+                warnings.warn(
+                    f"val/{checkpoint_metric} was NaN after every epoch, so no epoch is the best"
+                    f"{'' if output_dir is None else ' and best/ was not written'}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            elif val_data is not None and checkpoint_metric is not None:
                 where_saved = "" if output_dir is None else ", saved in best/"
                 if verbose:
                     print(f"best epoch {best_epoch}  val/{checkpoint_metric} {best_score:.2f}{where_saved}")
@@ -573,11 +597,25 @@ class ReIDModel:
     ) -> dict[str, float]:
         """Score the model with ``evaluate`` in eval mode, and return its metrics named as ``val/`` columns.
 
-        It doesn't affect the current random state.
+        It doesn't affect the random state of Python's ``random``, numpy or torch on CPU.
+
+        Raises:
+            ValueError: If the protocol's ``metric_values`` returns other metrics than its ``metric_names``.
         """
         self._backbone.eval()
-        with torch.random.fork_rng(devices=[]):  # devices=[] forks only the CPU generator, the one a DataLoader uses
-            result = self.evaluate(val_data, val_gallery, protocol=val_protocol, verbose=False)
+        # A custom protocol may draw from random or numpy, which train seeds too
+        random_state, numpy_state = random.getstate(), np.random.get_state()
+        try:
+            with torch.random.fork_rng(devices=[]):  # devices=[] forks only the CPU generator, which a DataLoader uses
+                result = self.evaluate(val_data, val_gallery, protocol=val_protocol, verbose=False)
+        finally:
+            random.setstate(random_state)
+            np.random.set_state(numpy_state)
+        if set(result.metrics) != set(val_protocol.metric_names):
+            raise ValueError(
+                f"{type(val_protocol).__name__}.metric_values returned {', '.join(result.metrics)}, but its "
+                f"metric_names are {', '.join(val_protocol.metric_names)}. They must name the same metrics."
+            )
         return {f"val/{name}": value for name, value in result.metrics.items()}
 
     def _classification_head(self, num_identities: int) -> nn.Linear:
@@ -669,16 +707,18 @@ class ReIDModel:
                     "val_protocol must be an EvaluationProtocol, such as RetrievalProtocol() or "
                     f"ReassociationProtocol(), got {type(val_protocol).__name__}."
                 )
-            if checkpoint_metric == "auto" and not isinstance(val_protocol, (RetrievalProtocol, ReassociationProtocol)):
+            # train has already turned "auto" into a metric for the two protocols that have one
+            if checkpoint_metric == "auto":
                 raise ValueError(
                     f'checkpoint_metric="auto" has no metric for {type(val_protocol).__name__}, only for '
                     "RetrievalProtocol and ReassociationProtocol. Pass one of its metrics, "
                     f"{', '.join(val_protocol.metric_names)}, or None."
                 )
-            if checkpoint_metric not in (None, "auto", *val_protocol.metric_names):
+            if checkpoint_metric not in (None, *val_protocol.metric_names):
                 raise ValueError(
                     f"checkpoint_metric={checkpoint_metric!r} isn't a metric of {type(val_protocol).__name__}, which "
-                    f"reports {', '.join(val_protocol.metric_names)}. Pass one of them, without the val/ prefix."
+                    f"reports {', '.join(val_protocol.metric_names)}. Pass one of them, without the val/ prefix. "
+                    'The default, "auto", means "map" for RetrievalProtocol and "mrr" for ReassociationProtocol.'
                 )
         else:
             ignored = []
