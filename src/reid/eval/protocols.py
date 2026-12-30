@@ -28,7 +28,9 @@ class EvaluationProtocol(ABC):
     what lets several models, or several training epochs, be scored on
     identical inputs.
 
-    Subclasses implement ``_build_query_gallery`` and ``metric_values``.
+    Subclasses implement ``_build_query_gallery`` and ``metric_values``. A subclass
+    with settings of its own should also define ``__repr__``, which is how
+    ``ReIDModel.train`` records the protocol in ``training_config.json``.
 
     Attributes:
         name: Protocol name recorded in result metadata.
@@ -42,6 +44,10 @@ class EvaluationProtocol(ABC):
     metric_names: tuple[str, ...]
     distance: str = "cosine"
     exclude_same_pid_camid: bool = True
+
+    def __repr__(self) -> str:
+        # Not written as a constructor call, since a subclass may have settings this doesn't know
+        return f"<{type(self).__name__} distance={self.distance!r}>"
 
     def build_query_gallery(
         self,
@@ -127,8 +133,8 @@ class RetrievalProtocol(EvaluationProtocol):
 
     def __repr__(self) -> str:
         return (
-            f"RetrievalProtocol(queries_per_id={self.queries_per_id}, min_crops={self.min_crops}, seed={self.seed}, "
-            f"distance={self.distance!r})"
+            f"{type(self).__name__}(queries_per_id={self.queries_per_id}, min_crops={self.min_crops}, "
+            f"seed={self.seed}, distance={self.distance!r})"
         )
 
     def _build_query_gallery(
@@ -199,7 +205,7 @@ class ReassociationProtocol(EvaluationProtocol):
 
     def __repr__(self) -> str:
         return (
-            f"ReassociationProtocol(gap_frames={self.gap_frames}, query_stride={self.query_stride}, "
+            f"{type(self).__name__}(gap_frames={self.gap_frames}, query_stride={self.query_stride}, "
             f"distance={self.distance!r})"
         )
 
