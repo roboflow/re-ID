@@ -36,7 +36,7 @@ def train_one_epoch(
         backbone: Encoder returning ``(B, D)`` embeddings.
         head: Maps embeddings to one score per training identity.
         loader: Batches of ``(images, labels)``.
-        optimizer: Optimizer over the backbone and head parameters.
+        optimizer: Optimizer over the parameters of the backbone, the head and the losses.
         scaler: Gradient scaler, enabled when ``mixed_precision`` is. It scales the loss up so float16 gradients
             don't round to zero, and the gradients back down before the optimizer step.
         device: Device of ``backbone`` and ``head``, where each batch is moved.
@@ -51,7 +51,7 @@ def train_one_epoch(
 
     Returns:
         The epoch's mean ``train/loss`` (the weighted total), ``train/classification_loss`` and
-        ``train/embedding_loss`` (both unweighted).
+        ``train/embedding_loss`` (both unweighted). A loss with weight 0 is not computed and is 0.0.
     """
     _set_backbone_frozen(backbone, freeze_backbone)
     totals = {"train/loss": 0.0, "train/classification_loss": 0.0, "train/embedding_loss": 0.0}
@@ -63,8 +63,11 @@ def train_one_epoch(
         optimizer.zero_grad()
         with torch.autocast(device_type="cuda", enabled=mixed_precision):
             embeddings = backbone(images)
-            classification = classification_loss(head(embeddings), labels)
-            embedding = embedding_loss(embeddings, labels)
+            scores = head(embeddings)
+            # A loss with weight 0 is not called. Its zero stays tied to the graph, so backward() works even when the
+            # other loss reaches no trainable parameter, as the embedding loss does with a frozen backbone.
+            classification = classification_loss(scores, labels) if classification_loss_weight else (scores * 0).sum()
+            embedding = embedding_loss(embeddings, labels) if embedding_loss_weight else (embeddings * 0).sum()
             loss = classification_loss_weight * classification + embedding_loss_weight * embedding
         scaler.scale(loss).backward()
         scaler.step(optimizer)
@@ -78,6 +81,11 @@ def train_one_epoch(
     return {name: total / len(loader) for name, total in totals.items()}
 
 
+def set_trainable(parameter: nn.Parameter, trainable: bool) -> None:
+    """Set whether ``parameter`` trains. An integer or boolean one never does, since torch gives it no gradient."""
+    parameter.requires_grad = trainable and (parameter.is_floating_point() or parameter.is_complex())
+
+
 def _set_backbone_frozen(backbone: nn.Module, frozen: bool) -> None:
     """Put ``backbone`` in train mode and set which of its modules train.
 
@@ -88,7 +96,7 @@ def _set_backbone_frozen(backbone: nn.Module, frozen: bool) -> None:
     backbone.train()
     for name, parameter in backbone.named_parameters():
         module_name = name.split(".", 1)[0]
-        parameter.requires_grad = not frozen or module_name in trainable_when_frozen
+        set_trainable(parameter, not frozen or module_name in trainable_when_frozen)
     if frozen:
         for name, module in backbone.named_children():
             if name not in trainable_when_frozen:

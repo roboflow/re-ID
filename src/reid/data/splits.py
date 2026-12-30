@@ -64,6 +64,13 @@ class ReIDSplit:
         split, such as Market-1501. Person and camera IDs are kept as they are. Images of ``gallery_junk_pids``, which
         a training split shouldn't hold, go to neither split, with a warning.
 
+        If the split has real camera IDs, score the validation split with ``model.evaluate(val, val)``: each image is a
+        query against the whole split with the real camera IDs, and images of the same person from the same camera,
+        the query's own image included, are ignored. People seen by only one camera are not scored.
+        ``model.evaluate(val)`` instead replaces the camera IDs, so same-camera images count as matches. Use it for a
+        split without camera IDs (all ``-1``), such as one from ``load_identity_folders``, where
+        ``model.evaluate(val, val)`` has no match left and raises ``ValueError``.
+
         Args:
             num_val_identities: Number of people in the validation split, at least 1 and fewer than the people in the
                 split.
@@ -77,37 +84,42 @@ class ReIDSplit:
         """
         validate_positive_int(num_val_identities, "num_val_identities")
 
-        # Skip images of junk IDs, which have no identity to train or validate on
-        junk = np.isin(self.pids, list(self.gallery_junk_pids))
-        if junk.any():
-            junk_ids = ", ".join(str(pid) for pid in np.unique(self.pids[junk]))
-            warnings.warn(
-                f"Skipping {junk.sum()} of the {len(self)} images, whose person IDs {junk_ids} mark junk such as "
-                "Market-1501's bad detections. A training split holds no junk, so check that this isn't a test "
-                "gallery.",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        people = np.unique(self.pids[~junk]).tolist()
+        split = _drop_junk(self, stacklevel=3)  # 3 points the warning at the caller's line
+        people = np.unique(split.pids).tolist()
         if num_val_identities >= len(people):
             raise ValueError(
                 f"num_val_identities must be fewer than the {len(people)} people in the split, "
                 f"got {num_val_identities}."
             )
-        drawn = np.isin(self.pids, random.Random(seed).sample(people, num_val_identities))
-        kept = ~drawn & ~junk
-        paths = np.asarray(self.image_paths)
-        train = ReIDSplit(
-            image_paths=paths[kept].tolist(),
-            pids=self.pids[kept],
-            camids=self.camids[kept],
-            gallery_junk_pids=self.gallery_junk_pids,
-        )
-        val = ReIDSplit(
-            image_paths=paths[drawn].tolist(),
-            pids=self.pids[drawn],
-            camids=self.camids[drawn],
-            gallery_junk_pids=self.gallery_junk_pids,
-        )
-        return train, val
+        drawn = np.isin(split.pids, random.Random(seed).sample(people, num_val_identities))
+        return _select(split, ~drawn), _select(split, drawn)
+
+
+def _select(split: ReIDSplit, keep: np.ndarray) -> ReIDSplit:
+    """Return the split of the images where ``keep``, a boolean mask of shape ``(N,)``, is true."""
+    return ReIDSplit(
+        image_paths=np.asarray(split.image_paths)[keep].tolist(),
+        pids=split.pids[keep],
+        camids=split.camids[keep],
+        gallery_junk_pids=split.gallery_junk_pids,
+    )
+
+
+def _drop_junk(split: ReIDSplit, stacklevel: int) -> ReIDSplit:
+    """Return ``split`` without the images of its ``gallery_junk_pids``, warning if it holds any.
+
+    Junk images have no identity to train or validate on. ``stacklevel`` is passed to ``warnings.warn``, counted from
+    this function.
+    """
+    junk = np.isin(split.pids, list(split.gallery_junk_pids))
+    if not junk.any():
+        return split
+    junk_ids = ", ".join(str(pid) for pid in np.unique(split.pids[junk]))
+    warnings.warn(
+        f"Skipping {junk.sum()} of the {len(split)} images, whose person IDs {junk_ids} mark junk such as "
+        "Market-1501's bad detections. A training split holds no junk, so check that this isn't a test "
+        "gallery.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    return _select(split, ~junk)

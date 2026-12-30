@@ -1,0 +1,76 @@
+name: 🐞 Bug Report
+description: Report an error, a wrong result or other unexpected behavior in reid
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please report security problems privately instead, as the [security policy](https://github.com/roboflow/re-ID/blob/main/.github/SECURITY.md) describes.
+
+  - type: checkboxes
+    attributes:
+      label: Search before asking
+      options:
+        - label: I searched the [issues](https://github.com/roboflow/re-ID/issues?q=is%3Aissue) and found no similar report.
+          required: true
+
+  - type: textarea
+    attributes:
+      label: Bug
+      description: What did you expect, and what happened instead? Include the full traceback if there is one.
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Minimal reproducible example
+      description: The shortest code that shows the problem. Random arrays or images are fine if the bug does not depend on the content.
+      render: python
+      placeholder: |
+        import numpy as np
+        import supervision as sv
+        from reid import ReIDModel
+
+        model = ReIDModel("osnet_x1_0", device="cpu")
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        detections = sv.Detections(xyxy=np.array([[10, 10, 60, 160]], dtype=np.float32))
+        model.extract_embeddings(detections, frame)
+    validations:
+      required: true
+
+  - type: input
+    attributes:
+      label: Model and weights
+      description: The pretrained name, or the architecture and where the weights come from.
+      placeholder: osnet_x1_0_msmt17_combineall
+    validations:
+      required: false
+
+  - type: textarea
+    attributes:
+      label: Environment
+      description: Run `pip show reid torch torchvision timm supervision` for the versions.
+      value: |
+        - reid:
+        - torch / torchvision:
+        - timm:
+        - supervision:
+        - Python:
+        - OS:
+        - Device (CPU, CUDA GPU, Apple MPS):
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Additional context
+      description: For low accuracy, name the dataset, the distance (cosine or euclidean), your scores and the scores you expected.
+    validations:
+      required: false
+
+  - type: checkboxes
+    attributes:
+      label: Are you willing to submit a PR?
+      options:
+        - label: Yes, I'd like to help by submitting a PR.

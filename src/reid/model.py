@@ -15,6 +15,7 @@ Array-type boundary: torch tensors stay inside the model; embeddings cross to
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import tempfile
@@ -30,7 +31,7 @@ import torch
 import torch.nn as nn
 from PIL import Image as PILImage
 from safetensors.torch import save_file
-from torch.optim.lr_scheduler import LRScheduler
+from torch.optim.lr_scheduler import LRScheduler, MultiplicativeLR
 from torch.utils.data import DataLoader, StackDataset
 from torchvision.transforms import ColorJitter, RandomErasing, RandomHorizontalFlip
 
@@ -39,11 +40,12 @@ from reid.catalog import ModelCard, save_model_config
 from reid.checks import validate_int_at_least, validate_positive_int
 from reid.crop_dataset import CropDataset
 from reid.data import ReIDSplit
+from reid.data.splits import _drop_junk
 from reid.eval import EvaluationProtocol, ReIDResult, RetrievalProtocol
 from reid.eval.metrics import _compute_reid_metrics, distance_matrix
 from reid.loaders import load_state_dict, resolve_load_plan, resolve_weights
 from reid.preprocessing import ReIDPreprocessing
-from reid.training.epoch import train_one_epoch
+from reid.training.epoch import set_trainable, train_one_epoch
 from reid.training.losses import TripletLoss
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
 from reid.training.sampling import PKSampler, build_sequence_groups, drop_ungrouped_crops
@@ -138,7 +140,8 @@ class ReIDModel:
         """Length of the embeddings this model returns, measured once by embedding a dummy crop."""
         height, width = self._preprocessing.input_size
         dummy_crop = torch.zeros(1, 3, height, width, device=self._device)  # only the output's shape matters
-        with torch.inference_mode():
+        # not inference_mode: a module may cache a tensor here that backward() later needs, and train calls this first
+        with torch.no_grad():
             dummy_embedding = self._backbone(dummy_crop)
         return dummy_embedding.shape[1]
 
@@ -167,8 +170,9 @@ class ReIDModel:
 
         Args:
             source: Model source (alias, Hub URL, file or folder URL, or local path).
-            architecture: Backbone override; required for bare weight files, and
-                must be the architecture the weights were trained with.
+            architecture: Backbone override; required for bare weight files and for a folder saved from a model built
+                from your own module, which takes a module of that class. It must be the architecture the weights were
+                trained with.
             preprocessing: Preprocessing override.
             device: Compute device (``"auto"`` picks the best available).
 
@@ -178,7 +182,8 @@ class ReIDModel:
         Raises:
             ValueError: If a bare weights file is given without ``architecture``, or the weights cover less of the
                 architecture than required: all of it for a pretrained name or saved model, half for a bare weights
-                file.
+                file. Also if a saved folder records an architecture that is neither a registered name nor
+                ``timm:<name>``, such as your own module's class name, and no ``architecture`` is passed.
         """
         # Resolve the load recipe (architecture, weights, preprocessing, domain
         # warning, and strictness) in one place.
@@ -219,7 +224,11 @@ class ReIDModel:
 
         # Write the files into a temporary folder, then move each one into directory in a single step
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
-            state_dict = {key: value.detach().cpu() for key, value in self._backbone.state_dict().items()}
+            # safetensors refuses tensors that share memory or aren't contiguous, so copy each into its own dense one
+            state_dict = {
+                key: value.detach().cpu().clone(memory_format=torch.contiguous_format)
+                for key, value in self._backbone.state_dict().items()
+            }
             save_file(state_dict, os.path.join(temporary, "weights.safetensors"))
             card = ModelCard(
                 architecture=self._architecture_name,
@@ -277,14 +286,15 @@ class ReIDModel:
         warmup moves to its end, and the second drop always comes at least one epoch after the first.
 
         Start from trained weights loaded with ``from_pretrained``. ``ReIDModel(architecture)`` starts from random
-        weights. The model ends in eval mode with the last epoch's weights and every parameter trainable, and
-        ``save`` writes it without the classification head.
+        weights. The model ends in eval mode with the last epoch's weights and every parameter trainable, except
+        integer and boolean ones, which can't train. ``save`` writes it without the classification head.
 
         With ``output_dir``, ``train`` writes ``training_config.json`` before the first epoch, then after every epoch
         saves the model to ``last/``, as ``save`` does, and appends the epoch to ``metrics.csv``.
 
         Args:
-            train_data: Training crops and their person IDs, for example from ``load_identity_folders``.
+            train_data: Training crops and their person IDs, for example from ``load_identity_folders``. Images of its
+                ``gallery_junk_pids`` are skipped with a warning and count as neither crops nor identities.
             output_dir: Folder for ``last/``, ``metrics.csv`` and ``training_config.json``. ``None`` writes nothing.
             epochs: Number of epochs.
             steps_per_epoch: Batches per epoch. ``None`` makes an epoch as many batches as the crops fill,
@@ -304,6 +314,8 @@ class ReIDModel:
                 ``lr_scheduler(optimizer, **lr_scheduler_kwargs)`` and stepped once per epoch. ``None`` uses the
                 drops above. ``ReduceLROnPlateau``, ``OneCycleLR``, ``CyclicLR``, ``ChainedScheduler`` and
                 ``SequentialLR`` raise, since ``train`` steps the scheduler once per epoch with no score.
+                ``MultiplicativeLR`` raises with ``warmup_epochs`` above 0, since its first factor would apply one epoch
+                early. Pass ``warmup_epochs=0``, or ``LambdaLR`` with the cumulative factor.
             lr_scheduler_kwargs: The arguments ``lr_scheduler`` takes besides the optimizer, as listed in its
                 ``torch.optim.lr_scheduler`` documentation, such as ``{"T_max": epochs - warmup_epochs}`` for
                 ``CosineAnnealingLR``.
@@ -313,11 +325,15 @@ class ReIDModel:
                 layer. The other modules keep their BatchNorm statistics. Warns if this covers every epoch.
             classification_loss: Loss on the classification layer's scores, called as ``loss(scores, labels)``.
             embedding_loss: Loss on the embeddings, called as ``loss(embeddings, labels)``, such as
-                ``TripletLoss(margin=0.5)``.
-            classification_loss_weight: Weight of ``classification_loss`` in the total. ``0`` trains without it.
-            embedding_loss_weight: Weight of ``embedding_loss`` in the total. ``0`` trains without it.
+                ``TripletLoss(margin=0.5)``. Parameters of either loss, such as class centres, train with the
+                model's, at the same ``lr`` and ``weight_decay``.
+            classification_loss_weight: Weight of ``classification_loss`` in the total. ``0`` trains without it: the
+                loss is not computed and is logged as 0.0.
+            embedding_loss_weight: Weight of ``embedding_loss`` in the total. ``0`` trains without it: the loss is not
+                computed and is logged as 0.0.
             augmentations: ``torchvision.transforms`` objects, run in order on the resized crop. ``RandomErasing``
-                runs after normalisation, since it works on tensors. ``()`` turns augmentation off.
+                runs after normalisation, since it works on tensors, so it can't share a container such as
+                ``RandomApply`` with other augmentations. ``()`` turns augmentation off.
             num_workers: Processes that load and augment crops. ``0`` does it in the main process.
             mixed_precision: Train in mixed precision, running most operations in float16 instead of float32, which
                 is faster and uses less memory. It runs only on CUDA and has no effect on other devices.
@@ -341,15 +357,25 @@ class ReIDModel:
         Raises:
             TypeError: If ``train_data`` is not a ``ReIDSplit``.
             ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
+            ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
                 ``freeze_backbone_epochs`` below 0, or ``identities_per_batch`` or ``crops_per_identity`` below 2. Also
-                if ``train`` can't step ``lr_scheduler``, ``lr_scheduler_kwargs`` come without ``lr_scheduler``,
-                ``trainable_when_frozen`` names a module the backbone doesn't have, the augmentations change the
-                crop's size, or ``output_dir`` holds another run's ``last/`` or ``metrics.csv``. Without
-                ``sample_per_sequence``, also if ``train_data`` holds fewer identities than ``identities_per_batch``.
-                With it, also if a crop's path doesn't name its sequence, a person ID has crops in more than one
-                sequence, or no sequence holds 2 identities.
+                if ``train`` can't step ``lr_scheduler`` or it is a ``MultiplicativeLR`` after a warmup,
+                ``lr_scheduler_kwargs`` come without ``lr_scheduler``, ``trainable_when_frozen`` names a module the
+                backbone doesn't have, the augmentations change the crop's size or put ``RandomErasing`` in a
+                container with other augmentations, or ``output_dir`` holds another run's ``last/`` or
+                ``metrics.csv``. Without ``sample_per_sequence``, also if ``train_data`` holds fewer identities than
+                ``identities_per_batch``. With it, also if a crop's path doesn't name its sequence, a person ID has
+                crops in more than one sequence, or no sequence holds 2 identities.
+            RuntimeError: If an epoch's mean ``train/loss`` is NaN or infinite. That epoch is neither saved to
+                ``last/`` nor added to ``metrics.csv``.
         """
         # Check the arguments and the augmentations' crop size before any work
+        if not isinstance(train_data, ReIDSplit):
+            raise TypeError(
+                f"train_data must be a ReIDSplit, got {type(train_data).__name__}. "
+                "Load a folder of identity folders with load_identity_folders(root)."
+            )
+        train_data = _drop_junk(train_data, stacklevel=3)  # before anything counts identities or crops
         if output_dir is not None:
             output_dir = Path(output_dir)
         self._check_train_arguments(
@@ -396,11 +422,14 @@ class ReIDModel:
             persistent_workers=num_workers > 0,
         )
 
-        # The new classification head, the optimizer over it and the backbone, the schedule and mixed precision
+        # The new classification head, the optimizer over it, the backbone and the losses, the schedule and
+        # mixed precision
         head = self._classification_head(len(identities))
         classification_loss.to(self._device)  # a loss may hold tensors, such as class weights
         embedding_loss.to(self._device)
-        parameters = [*self._backbone.parameters(), *head.parameters()]
+        modules = (self._backbone, head, classification_loss, embedding_loss)
+        # Each parameter once, since a module passed twice or sharing weights would repeat them
+        parameters = list(dict.fromkeys(parameter for module in modules for parameter in module.parameters()))
         optimizer_instance = optimizer(parameters, lr=lr, weight_decay=weight_decay, **(optimizer_kwargs or {}))
         schedule = build_lr_schedule_with_warmup(
             optimizer_instance, epochs, warmup_epochs, lr_scheduler, lr_scheduler_kwargs
@@ -462,6 +491,12 @@ class ReIDModel:
                     description=f"Epoch {epoch}/{epochs}",
                     verbose=verbose,
                 )
+                # Stop before the save below replaces an earlier epoch's weights with diverged ones
+                if not math.isfinite(losses["train/loss"]):
+                    raise RuntimeError(
+                        f"train/loss is {losses['train/loss']} in epoch {epoch}, so training stopped without saving "
+                        "this epoch. Lower lr, or check the crops and the losses."
+                    )
                 schedule.step()
                 row = {"epoch": epoch, "lr": lr_this_epoch, **losses, "time": time.perf_counter() - start}
                 history.append(row)
@@ -472,7 +507,8 @@ class ReIDModel:
                     print(format_epoch_line(row, epochs))
         finally:
             # cleaning state if there are errors like OOM
-            self._backbone.requires_grad_(True)
+            for parameter in self._backbone.parameters():
+                set_trainable(parameter, True)
             self._backbone.zero_grad()
             self._backbone.eval()
         return history
@@ -503,11 +539,6 @@ class ReIDModel:
         sample_per_sequence: bool,
     ) -> None:
         """Raise if the arguments of ``ReIDModel.train`` can't make a run, and warn about runs that would surprise."""
-        if not isinstance(train_data, ReIDSplit):
-            raise TypeError(
-                f"train_data must be a ReIDSplit, got {type(train_data).__name__}. "
-                "Load a folder of identity folders with load_identity_folders(root)."
-            )
         if output_dir is not None:
             existing = [name for name in ("last", "metrics.csv") if (output_dir / name).exists()]
             if existing:
@@ -536,6 +567,12 @@ class ReIDModel:
                 "every batch and bring their own warmup, and ChainedScheduler and SequentialLR take schedulers already "
                 "built on the optimizer, which train creates itself. Pass a scheduler stepped once per epoch, such as "
                 "StepLR or CosineAnnealingLR."
+            )
+        # After a warmup, SequentialLR restarts it with its factor for epoch 0, which it skips when used alone
+        if lr_scheduler is not None and issubclass(lr_scheduler, MultiplicativeLR) and warmup_epochs > 0:
+            raise ValueError(
+                f"lr_scheduler={lr_scheduler.__name__} can't follow a warmup, since its first factor would apply one "
+                "epoch early. Pass warmup_epochs=0, or pass LambdaLR with the cumulative factor."
             )
         if lr_scheduler is None and lr_scheduler_kwargs is not None:
             raise ValueError("lr_scheduler_kwargs needs an lr_scheduler to pass them to.")
@@ -588,7 +625,9 @@ class ReIDModel:
             gallery: Gallery images for the queries in ``data``. Retrieval ranks
                 each query against all of them. Re-association ranks each query
                 against the gallery crops of the same sequence ``gap_frames``
-                later.
+                later, and takes queries only from the crops in ``data`` at frames
+                divisible by ``query_stride``; ``query_stride=1`` uses every crop as a
+                query.
             protocol: Evaluation protocol. Defaults to
                 ``RetrievalProtocol``.
             batch_size: Images per embedding batch.

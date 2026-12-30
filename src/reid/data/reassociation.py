@@ -17,10 +17,12 @@ from reid.data.mot import _parse_crop_path
 from reid.data.splits import ReIDSplit
 
 
-def _crops_by_frame(split: ReIDSplit) -> dict[str, dict[int, dict[int, Path]]]:
-    """Index MOT crops as ``{sequence: {frame: {track_id: path}}}``."""
+def _crops_by_frame(split: ReIDSplit, skip_pids: frozenset[int] = frozenset()) -> dict[str, dict[int, dict[int, Path]]]:
+    """Index MOT crops as ``{sequence: {frame: {track_id: path}}}``, leaving out person IDs in ``skip_pids``."""
     frames: dict[str, dict[int, dict[int, Path]]] = defaultdict(lambda: defaultdict(dict))
-    for path in map(Path, split.image_paths):
+    for path, pid in zip(map(Path, split.image_paths), split.pids.tolist()):
+        if pid in skip_pids:
+            continue
         sequence, track_id, frame = _parse_crop_path(path)
         if track_id in frames[sequence][frame]:
             raise ValueError(f"Duplicate sequence/identity/frame crop: {path}")
@@ -37,13 +39,16 @@ def _build_reassociation_candidates(
 ) -> tuple[ReIDSplit, ReIDSplit, np.ndarray, dict]:
     """Return the queries, the gallery crops they are ranked against, the candidate mask and counts.
 
-    Queries are the crops of ``data`` at frames divisible by ``query_stride``.
+    Queries are the crops of ``data`` at frames divisible by ``query_stride``; the others are counted in
+    ``num_off_stride_crops``.
     Candidates are all identities in the same sequence exactly ``gap_frames``
-    later, taken from ``gallery``, or from ``data`` when it is omitted. A query
-    is scored only if its identity is present among at least two candidates.
+    later, taken from ``gallery``, or from ``data`` when it is omitted, except
+    crops whose person ID is in that split's ``gallery_junk_pids``. A query is
+    scored only if its identity is present among at least two candidates.
     """
     query_frames = _crops_by_frame(data)
-    gallery_frames = query_frames if gallery is None else _crops_by_frame(gallery)
+    candidates = data if gallery is None else gallery
+    gallery_frames = _crops_by_frame(candidates, skip_pids=candidates.gallery_junk_pids)
     identities = {
         (sequence, identity)
         for frames in (query_frames, gallery_frames)
@@ -55,10 +60,12 @@ def _build_reassociation_candidates(
 
     records: list[tuple[str, int, Path, tuple[tuple[int, Path], ...]]] = []
     skipped = {"skipped_missing_future": 0, "skipped_absent_positive": 0, "skipped_insufficient_candidates": 0}
+    num_off_stride_crops = 0
     # filter out queries that don't have a possible match
     for sequence, seq_frames in sorted(query_frames.items()):
         for frame, crops in sorted(seq_frames.items()):
             if frame % query_stride:
+                num_off_stride_crops += len(crops)
                 continue
             future = gallery_frames.get(sequence, {}).get(frame + gap_frames)
             for identity, query_path in sorted(crops.items()):
@@ -72,7 +79,11 @@ def _build_reassociation_candidates(
                     records.append((sequence, identity, query_path, tuple(sorted(future.items()))))
 
     if not records:
-        raise ValueError("No re-association queries have a positive and at least two candidates.")
+        raise ValueError(
+            "No re-association queries have a positive and at least two candidates. "
+            f"Crops not used as queries because their frame is not divisible by query_stride={query_stride}: "
+            f"{num_off_stride_crops}."
+        )
 
     gallery_records = sorted(
         {(sequence, identity, path) for sequence, _, _, candidates in records for identity, path in candidates}
@@ -107,6 +118,7 @@ def _build_reassociation_candidates(
         "mean_candidates": float(candidate_counts.mean()),
         "min_candidates": int(candidate_counts.min()),
         "max_candidates": int(candidate_counts.max()),
+        "num_off_stride_crops": num_off_stride_crops,
         **skipped,
     }
     return query_split, gallery_split, candidate_mask, metadata
