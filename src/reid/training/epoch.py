@@ -81,6 +81,11 @@ def train_one_epoch(
     return {name: total / len(loader) for name, total in totals.items()}
 
 
+def set_trainable(parameter: nn.Parameter, trainable: bool) -> None:
+    """Set whether ``parameter`` trains. An integer or boolean one never does, since torch gives it no gradient."""
+    parameter.requires_grad = trainable and (parameter.is_floating_point() or parameter.is_complex())
+
+
 def _set_backbone_frozen(backbone: nn.Module, frozen: bool) -> None:
     """Put ``backbone`` in train mode and set which of its modules train.
 
@@ -91,7 +96,7 @@ def _set_backbone_frozen(backbone: nn.Module, frozen: bool) -> None:
     backbone.train()
     for name, parameter in backbone.named_parameters():
         module_name = name.split(".", 1)[0]
-        parameter.requires_grad = not frozen or module_name in trainable_when_frozen
+        set_trainable(parameter, not frozen or module_name in trainable_when_frozen)
     if frozen:
         for name, module in backbone.named_children():
             if name not in trainable_when_frozen:

@@ -36,6 +36,7 @@ def test_no_augmentations_gives_the_inference_pipeline() -> None:
         pytest.param(v2.RandomErasing(p=1.0), id="transforms.v2"),
         pytest.param(Compose([RandomApply([RandomErasing(p=1.0)], p=1.0)]), id="compose-random-apply"),
         pytest.param(v2.RandomApply([v2.Compose([v2.RandomErasing(p=1.0)])], p=1.0), id="v2-random-apply-compose"),
+        pytest.param(torch.nn.Sequential(RandomErasing(p=1.0)), id="nn-sequential"),
     ],
 )
 def test_random_erasing_runs_on_the_normalised_tensor(augmentation: torch.nn.Module | Compose) -> None:
@@ -50,10 +51,15 @@ def test_random_erasing_runs_on_the_normalised_tensor(augmentation: torch.nn.Mod
     assert (tensor == 0).any()
 
 
-def test_rejects_mixed_random_apply_before_sampling() -> None:
+@pytest.mark.parametrize(
+    "group",
+    [
+        pytest.param(v2.RandomApply([RandomHorizontalFlip(), RandomErasing()], p=0.0), id="random-apply"),
+        pytest.param(torch.nn.Sequential(RandomHorizontalFlip(), RandomErasing(p=0.0)), id="nn-sequential"),
+    ],
+)
+def test_rejects_a_mixed_group_before_sampling(group: torch.nn.Module) -> None:
     """Splitting a single random decision across image and tensor stages would change its meaning."""
-    group = v2.RandomApply([RandomHorizontalFlip(), RandomErasing()], p=0.0)
-
     with pytest.raises(ValueError, match="RandomErasing.*top level"):
         build_train_transform(ReIDPreprocessing(), [group])
 

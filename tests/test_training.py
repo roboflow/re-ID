@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import csv
 import json
+import random
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -124,6 +125,40 @@ class _CountingAugmentation(nn.Module):
     def forward(self, image: Image.Image) -> Image.Image:
         self.calls += 1
         return image
+
+
+class _RandomDrawsAugmentation(nn.Module):
+    """An augmentation that records one draw of ``random`` and one of numpy per crop, and leaves the crop unchanged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.draws: list[tuple[float, float]] = []
+
+    def forward(self, image: Image.Image) -> Image.Image:
+        self.draws.append((random.random(), np.random.rand()))
+        return image
+
+
+class _RecordingSGD(torch.optim.SGD):
+    """SGD that keeps a copy of the first parameter's gradient at every step."""
+
+    gradients: list[torch.Tensor]
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
+        self.gradients.append(self.param_groups[0]["params"][0].grad.clone())
+        return super().step(closure)
+
+
+class _IntegerParameterBackbone(nn.Module):
+    """A backbone holding an integer parameter, which can't have a gradient."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.order = nn.Parameter(torch.arange(8).flip(0), requires_grad=False)
+        self.features = _small_backbone()
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return self.features(images)[:, self.order]
 
 
 class _CachingBackbone(nn.Module):
@@ -326,6 +361,73 @@ class TestTraining:
         _train(model, crops)  # train's first pass through the backbone only measures the embedding's length
 
         assert not torch.equal(weight_before, backbone.features[0].weight)
+
+    def test_history_holds_the_mean_loss_of_the_epochs_batches(self, crops: ReIDSplit) -> None:
+        history = _train(
+            _small_module(),
+            crops,
+            steps_per_epoch=3,
+            classification_loss=_ConstantLoss(7.0),
+            embedding_loss=_ConstantLoss(2.0),
+        )
+
+        assert history[0]["train/loss"] == pytest.approx(9.0)
+        assert history[0]["train/classification_loss"] == pytest.approx(7.0)
+        assert history[0]["train/embedding_loss"] == pytest.approx(2.0)
+
+    @pytest.mark.parametrize("freeze_backbone_epochs", [0, 1])
+    def test_trains_a_module_with_an_integer_parameter(self, crops: ReIDSplit, freeze_backbone_epochs: int) -> None:
+        backbone = _IntegerParameterBackbone()
+        model = ReIDModel(backbone, preprocessing=ReIDPreprocessing(input_size=(64, 32)), device="cpu")
+        weight_before = backbone.features[0].weight.detach().clone()
+
+        _train(model, crops, epochs=2, freeze_backbone_epochs=freeze_backbone_epochs)
+
+        assert not torch.equal(weight_before, backbone.features[0].weight)
+        assert backbone.order.tolist() == [7, 6, 5, 4, 3, 2, 1, 0]
+        assert backbone.features[0].weight.requires_grad
+        assert not backbone.training
+
+    def test_each_step_uses_only_its_own_gradients(self, tmp_path: Path) -> None:
+        write_identity_crops(tmp_path / "crops", num_ids=2, num_per=2)  # one batch holds every crop
+        gradients: list[torch.Tensor] = []
+        optimizer = type("RecordingSGD", (_RecordingSGD,), {"gradients": gradients})
+
+        _train(
+            _small_module(),
+            load_identity_folders(tmp_path / "crops"),
+            steps_per_epoch=2,
+            lr=0.0,  # so both steps see the same weights as well as the same crops
+            optimizer=optimizer,
+            augmentations=(),
+        )
+
+        first, second = gradients
+        assert first.abs().max() > 0
+        torch.testing.assert_close(first, second, rtol=1e-3, atol=1e-6)
+
+    def test_an_epoch_has_a_batch_when_the_crops_do_not_fill_one(self, tmp_path: Path) -> None:
+        write_identity_crops(tmp_path / "crops", num_ids=2, num_per=1)
+
+        _train(
+            _small_module(),
+            load_identity_folders(tmp_path / "crops"),
+            steps_per_epoch=None,
+            output_dir=tmp_path / "out",
+        )
+
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text(encoding="utf-8"))
+        assert config["steps_per_epoch"] == 1
+
+    def test_seeds_random_and_numpy_for_augmentations_that_use_them(self, crops: ReIDSplit) -> None:
+        first, second = _RandomDrawsAugmentation(), _RandomDrawsAugmentation()
+
+        for augmentation in (first, second):
+            _train(_small_module(), crops, augmentations=[augmentation])
+
+        # the first draw comes from the crop-size probe, before train seeds
+        assert len(first.draws) == 5
+        assert first.draws[1:] == second.draws[1:]
 
     def test_augments_every_crop_it_trains_on(self, crops: ReIDSplit) -> None:
         augmentation = _CountingAugmentation()

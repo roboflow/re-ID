@@ -411,8 +411,8 @@ def load_state_dict(
 
     missing = [k for k in target if k not in matched]
     total = len(target)
-    # A module without weights, such as pooling alone, has nothing left unmatched
-    matched_fraction = len(matched) / total if total else 1.0
+    # A module without weights, such as pooling alone, matches only a file without weights
+    matched_fraction = len(matched) / total if total else float(not state_dict)
     summary = (
         f"loaded {len(matched)}/{total} params ({matched_fraction:.0%}); "
         f"{len(missing)} missing, {len(unexpected)} unused"

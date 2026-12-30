@@ -22,7 +22,8 @@ def write_training_config(output_dir: Path, config: dict[str, object]) -> None:
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     # default=str writes values JSON has no type for, such as a function in lr_scheduler_kwargs
-    (output_dir / "training_config.json").write_text(json.dumps(config, indent=2, default=str) + "\n")
+    text = json.dumps(config, indent=2, default=str) + "\n"
+    (output_dir / "training_config.json").write_text(text, encoding="utf-8")
 
 
 def append_metrics_row(output_dir: Path, row: dict[str, float]) -> None:
@@ -34,7 +35,7 @@ def append_metrics_row(output_dir: Path, row: dict[str, float]) -> None:
     """
     metrics = output_dir / "metrics.csv"
     is_new = not metrics.exists()
-    with metrics.open("a", newline="") as file:
+    with metrics.open("a", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(row.keys()))
         if is_new:
             writer.writeheader()

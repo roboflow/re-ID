@@ -45,7 +45,7 @@ from reid.eval import EvaluationProtocol, ReIDResult, RetrievalProtocol
 from reid.eval.metrics import _compute_reid_metrics, distance_matrix
 from reid.loaders import load_state_dict, resolve_load_plan, resolve_weights
 from reid.preprocessing import ReIDPreprocessing
-from reid.training.epoch import train_one_epoch
+from reid.training.epoch import set_trainable, train_one_epoch
 from reid.training.losses import TripletLoss
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
 from reid.training.sampling import PKSampler
@@ -483,7 +483,8 @@ class ReIDModel:
                     print(format_epoch_line(row, epochs))
         finally:
             # cleaning state if there are errors like OOM
-            self._backbone.requires_grad_(True)
+            for parameter in self._backbone.parameters():
+                set_trainable(parameter, True)
             self._backbone.zero_grad()
             self._backbone.eval()
         return history

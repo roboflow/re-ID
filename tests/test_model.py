@@ -762,6 +762,15 @@ class TestRoundTrip:
         dets = sv.Detections(xyxy=np.array([[0, 0, 128, 256]], dtype=np.float32))
         np.testing.assert_allclose(reloaded.extract_embeddings(dets, frame), saved.extract_embeddings(dets, frame))
 
+    @pytest.mark.filterwarnings("ignore:Only loaded 0/0")
+    def test_module_without_weights_rejects_a_file_with_weights(self, tmp_path: Path) -> None:
+        weights = tmp_path / "unrelated.pth"
+        torch.save(nn.Linear(4, 2).state_dict(), weights)
+        pooling = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+        with pytest.raises(ValueError, match="matched only 0 of 0"):
+            ReIDModel.from_pretrained(str(weights), architecture=pooling, device="cpu")
+
 
 @pytest.mark.slow
 def test_msmt17_combineall_alias_loads_with_finite_output() -> None:

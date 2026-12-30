@@ -18,6 +18,7 @@ from torchvision.transforms import Compose, RandomApply, RandomChoice, RandomEra
 from reid.preprocessing import ReIDPreprocessing
 
 _CONTAINERS = (
+    nn.Sequential,
     Compose,
     RandomApply,
     RandomChoice,
@@ -34,7 +35,9 @@ def _runs_on_tensor(augmentation: object) -> bool:
     if not isinstance(augmentation, _CONTAINERS):
         return isinstance(augmentation, (RandomErasing, v2.RandomErasing))
 
-    stages = {_runs_on_tensor(child) for child in augmentation.transforms}
+    # nn.Sequential iterates over its modules; the torchvision containers list theirs in transforms
+    children = augmentation if isinstance(augmentation, nn.Sequential) else augmentation.transforms
+    stages = {_runs_on_tensor(child) for child in children}
     if len(stages) > 1:
         raise ValueError(
             "RandomErasing cannot share a container with image augmentations. "
