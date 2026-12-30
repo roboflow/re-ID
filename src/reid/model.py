@@ -48,7 +48,7 @@ from reid.preprocessing import ReIDPreprocessing
 from reid.training.epoch import set_trainable, train_one_epoch
 from reid.training.losses import TripletLoss
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
-from reid.training.sampling import PKSampler
+from reid.training.sampling import PKSampler, build_sequence_groups, drop_ungrouped_crops
 from reid.training.schedule import SCHEDULERS_TRAIN_CANNOT_STEP, build_lr_schedule_with_warmup
 from reid.training.transforms import build_train_transform
 
@@ -273,6 +273,8 @@ class ReIDModel:
         mixed_precision: bool = True,
         seed: int = 42,
         verbose: bool = True,
+        *,
+        sample_per_sequence: bool = False,
     ) -> list[dict[str, float]]:
         """Fine-tune this model on identity crops, in place on its ``device``, and return each epoch's losses.
 
@@ -296,7 +298,8 @@ class ReIDModel:
             output_dir: Folder for ``last/``, ``metrics.csv`` and ``training_config.json``. ``None`` writes nothing.
             epochs: Number of epochs.
             steps_per_epoch: Batches per epoch. ``None`` makes an epoch as many batches as the crops fill,
-                ``len(train_data) // (identities_per_batch * crops_per_identity)`` and at least 1.
+                ``len(train_data) // (identities_per_batch * crops_per_identity)`` and at least 1. Crops that
+                ``sample_per_sequence`` leaves out don't count.
             identities_per_batch: Identities in a batch, at least 2.
             crops_per_identity: Crops of each identity in a batch, at least 2.
             lr: Learning rate after the warmup.
@@ -337,6 +340,14 @@ class ReIDModel:
             seed: Seed for Python's ``random``, numpy and torch. On CPU, the same call on the same weights repeats the
                 run.
             verbose: Show a progress bar with the epoch's mean loss so far, and print one line after each epoch.
+            sample_per_sequence: Build every batch from one sequence, for tracking crops where a person ID only
+                holds inside its sequence. The sequence is read from each crop's path,
+                ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches`` names it. Each sequence
+                needs its own person IDs, as ``load_identity_folders`` gives them. A sequence with fewer than
+                ``identities_per_batch`` identities gives smaller batches, so an epoch sees fewer crops than one
+                pass. A sequence with a single identity is left out, with a warning. Its crops don't count in the
+                epoch's length, and its person gets no output in the classification layer. ``False`` mixes
+                sequences.
 
         Returns:
             One dict per epoch with ``epoch``, ``lr`` (the learning rate the epoch trained at), ``train/loss`` (the
@@ -346,12 +357,14 @@ class ReIDModel:
         Raises:
             TypeError: If ``train_data`` is not a ``ReIDSplit``.
             ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
-                ``freeze_backbone_epochs`` below 0, ``identities_per_batch`` or ``crops_per_identity`` below 2, or
-                ``train_data`` holds fewer identities than ``identities_per_batch``. Also if ``train`` can't step
-                ``lr_scheduler`` or it is a ``MultiplicativeLR`` after a warmup, ``lr_scheduler_kwargs`` come without
-                ``lr_scheduler``, ``trainable_when_frozen`` names a module the backbone doesn't have, the augmentations
-                change the crop's size or put ``RandomErasing`` in a container with other augmentations, or
-                ``output_dir`` holds another run's ``last/`` or ``metrics.csv``.
+                ``freeze_backbone_epochs`` below 0, or ``identities_per_batch`` or ``crops_per_identity`` below 2. Also
+                if ``train`` can't step ``lr_scheduler`` or it is a ``MultiplicativeLR`` after a warmup,
+                ``lr_scheduler_kwargs`` come without ``lr_scheduler``, ``trainable_when_frozen`` names a module the
+                backbone doesn't have, the augmentations change the crop's size or put ``RandomErasing`` in a
+                container with other augmentations, or ``output_dir`` holds another run's ``last/`` or
+                ``metrics.csv``. Without ``sample_per_sequence``, also if ``train_data`` holds fewer identities than
+                ``identities_per_batch``. With it, also if a crop's path doesn't name its sequence, a person ID has
+                crops in more than one sequence, or no sequence holds 2 identities.
             RuntimeError: If an epoch's mean ``train/loss`` is NaN or infinite. That epoch is neither saved to
                 ``last/`` nor added to ``metrics.csv``.
         """
@@ -375,6 +388,7 @@ class ReIDModel:
             lr_scheduler,
             lr_scheduler_kwargs,
             freeze_backbone_epochs,
+            sample_per_sequence=sample_per_sequence,
         )
         transform = build_train_transform(self._preprocessing, augmentations)
 
@@ -383,14 +397,22 @@ class ReIDModel:
         np.random.seed(seed)
         torch.manual_seed(seed)
 
+        # Drop the crops of sequences with a single identity, which no batch uses, so nothing below counts them
+        groups = None
+        if sample_per_sequence:
+            groups = build_sequence_groups(train_data.image_paths, train_data.pids)
+            train_data = drop_ungrouped_crops(train_data, groups)
+
         # Batches of identities_per_batch identities with crops_per_identity crops each
         identities, labels = np.unique(train_data.pids, return_inverse=True)
+        # The sampler draws labels, so turn the person IDs in the groups into labels
+        groups = [np.searchsorted(identities, group).tolist() for group in groups] if groups is not None else None
         if steps_per_epoch is None:
             num_batches = max(1, len(train_data) // (identities_per_batch * crops_per_identity))
         else:
             num_batches = steps_per_epoch
         crops = CropDataset(train_data.image_paths, transform)
-        sampler = PKSampler(labels, identities_per_batch, crops_per_identity, num_batches, seed)
+        sampler = PKSampler(labels, identities_per_batch, crops_per_identity, num_batches, seed, groups)
         loader = DataLoader(
             StackDataset(crops, torch.as_tensor(labels)),
             batch_sampler=sampler,
@@ -422,6 +444,7 @@ class ReIDModel:
                 "steps_per_epoch": num_batches,
                 "identities_per_batch": identities_per_batch,
                 "crops_per_identity": crops_per_identity,
+                "sample_per_sequence": sample_per_sequence,
                 "lr": lr,
                 "warmup_epochs": warmup_epochs,
                 "weight_decay": weight_decay,
@@ -511,6 +534,8 @@ class ReIDModel:
         lr_scheduler: type[LRScheduler] | None,
         lr_scheduler_kwargs: dict[str, object] | None,
         freeze_backbone_epochs: int,
+        *,
+        sample_per_sequence: bool,
     ) -> None:
         """Raise if the arguments of ``ReIDModel.train`` can't make a run, and warn about runs that would surprise."""
         if output_dir is not None:
@@ -526,8 +551,9 @@ class ReIDModel:
         # The embedding loss compares crops of one identity with crops of others, so a batch needs 2 of each.
         validate_int_at_least(identities_per_batch, "identities_per_batch", 2)
         validate_int_at_least(crops_per_identity, "crops_per_identity", 2)
+        # With sample_per_sequence, a small sequence gives smaller batches, and build_sequence_groups checks its size
         num_identities = len(np.unique(train_data.pids))
-        if num_identities < identities_per_batch:
+        if not sample_per_sequence and num_identities < identities_per_batch:
             raise ValueError(
                 f"identities_per_batch={identities_per_batch} needs at least {identities_per_batch} identities in "
                 f"train_data, got {num_identities}."
