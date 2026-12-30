@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 from matplotlib.figure import Figure
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 from torch.optim.lr_scheduler import OneCycleLR, StepLR
 from torchvision.transforms import CenterCrop
 
@@ -78,6 +79,20 @@ def _write_broken_png(path: Path) -> None:
 def _write_oversized_png(path: Path) -> None:
     """Write a small file with more pixels than Pillow agrees to open."""
     Image.new("1", (14_000, 14_000)).save(path)
+
+
+def _write_png_with_long_text(path: Path) -> None:
+    """Write an intact PNG with more compressed text than Pillow agrees to unpack."""
+    text = PngInfo()
+    text.add_text("comment", "x" * 2 * 1024 * 1024, zip=True)
+    Image.new("RGB", (32, 64)).save(path, pnginfo=text)
+
+
+def _with_unscored_crop(crops: ReIDSplit, path: Path) -> ReIDSplit:
+    """Add ``path`` as the only crop of person 4, since retrieval scores people with at least 2."""
+    return ReIDSplit(
+        image_paths=[*crops.image_paths, str(path)], pids=np.append(crops.pids, 4), camids=np.append(crops.camids, -1)
+    )
 
 
 def _missing_crops(pids: list[int]) -> ReIDSplit:
@@ -889,17 +904,14 @@ class TestOutputDir:
             pytest.param(_write_text_as_image, "cannot identify image file", id="not-an-image"),
             pytest.param(_write_broken_png, "broken PNG file", id="broken-png"),
             pytest.param(_write_oversized_png, "exceeds limit", id="oversized"),
+            pytest.param(_write_png_with_long_text, "Decompressed data too large", id="long-text"),
         ],
     )
     def test_skips_plots_of_unreadable_crop_that_is_not_scored(
         self, crops: ReIDSplit, tmp_path: Path, write_crop: Callable[[Path], None], reason: str
     ) -> None:
         write_crop(tmp_path / "unreadable.png")
-        val_data = ReIDSplit(
-            image_paths=[*crops.image_paths, str(tmp_path / "unreadable.png")],
-            pids=np.append(crops.pids, 4),  # person 4 has one crop, and retrieval scores people with at least 2
-            camids=np.append(crops.camids, -1),
-        )
+        val_data = _with_unscored_crop(crops, tmp_path / "unreadable.png")
 
         with pytest.warns(UserWarning, match="plot will be skipped") as caught:
             history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
@@ -907,11 +919,29 @@ class TestOutputDir:
         skipped = [warning for warning in caught if "plot will be skipped" in str(warning.message)]
         assert len(skipped) == 2  # before training and after epoch 1
         for warning in skipped:
+            assert f"its crop {tmp_path / 'unreadable.png'} can't be read" in str(warning.message)
             assert reason in str(warning.message)
             assert warning.filename == __file__  # it points at the call of train
         assert [row["epoch"] for row in history] == [0, 1]
         assert all("val/map" in row for row in history)
         assert not (tmp_path / "out" / "embeddings").exists()
+
+    def test_other_failure_while_embedding_the_plot_crops_ends_the_run(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        Image.new("RGB", (32, 64)).save(tmp_path / "readable.png")
+        val_data = _with_unscored_crop(crops, tmp_path / "readable.png")
+        extract = ReIDModel.extract_embeddings_from_paths
+
+        def run_out_of_memory(self: ReIDModel, image_paths: list[str], **kwargs: int) -> np.ndarray:
+            if str(tmp_path / "readable.png") in image_paths:  # only the plot embeds this crop
+                raise RuntimeError("out of memory")
+            return extract(self, image_paths, **kwargs)
+
+        monkeypatch.setattr(ReIDModel, "extract_embeddings_from_paths", run_out_of_memory)
+
+        with pytest.raises(RuntimeError, match="out of memory"):
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=val_data)
 
     def test_unreadable_scored_crop_ends_the_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
         write_identity_crops(tmp_path / "val", num_ids=2, num_per=2)

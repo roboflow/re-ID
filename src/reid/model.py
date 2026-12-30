@@ -83,6 +83,17 @@ def _select_device(device: str) -> torch.device:
     return torch.device(device)
 
 
+def _first_unreadable_image(image_paths: Sequence[str]) -> str | None:
+    """Return the first of ``image_paths`` that Pillow can't read, whatever error it raises, or ``None``."""
+    for path in image_paths:
+        try:
+            with PILImage.open(path) as image:
+                image.convert("RGB")
+        except Exception:
+            return path
+    return None
+
+
 def _plot_epoch(
     epoch: int,
     plot_embeddings: np.ndarray,
@@ -663,11 +674,14 @@ class ReIDModel:
                 if plot_crops:  # None without plots, and empty when gallery_junk_pids covers every person
                     try:
                         plot_embeddings = self.extract_embeddings_from_paths(plot_crops.image_paths)
-                    except (OSError, SyntaxError, PILImage.DecompressionBombError) as error:
+                    except Exception as error:
                         # The plot also shows crops that evaluate doesn't read, and those must not end the run. Pillow
-                        # raises SyntaxError for a broken PNG and DecompressionBombError for an image it finds too large
+                        # raises many kinds of error for them, so check the files to tell them from other failures
+                        unreadable = _first_unreadable_image(plot_crops.image_paths)
+                        if unreadable is None:
+                            raise
                         warnings.warn(
-                            f"An embeddings plot will be skipped, since one of its crops can't be read: {error}. "
+                            f"An embeddings plot will be skipped, since its crop {unreadable} can't be read: {error}. "
                             "Replace that file or leave it out of val_data.",
                             UserWarning,
                             stacklevel=3,
