@@ -284,8 +284,8 @@ class ReIDModel:
         warmup moves to its end, and the second drop always comes at least one epoch after the first.
 
         Start from trained weights loaded with ``from_pretrained``. ``ReIDModel(architecture)`` starts from random
-        weights. The model ends in eval mode with the last epoch's weights and every parameter trainable, and
-        ``save`` writes it without the classification head.
+        weights. The model ends in eval mode with the last epoch's weights and every parameter trainable, except
+        integer and boolean ones, which can't train. ``save`` writes it without the classification head.
 
         With ``output_dir``, ``train`` writes ``training_config.json`` before the first epoch, then after every epoch
         saves the model to ``last/``, as ``save`` does, and appends the epoch to ``metrics.csv``.

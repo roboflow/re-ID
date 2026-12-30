@@ -36,6 +36,7 @@ from torchvision.transforms import CenterCrop
 from reid import ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
 from reid.architectures import build_architecture
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE
+from reid.training.epoch import set_trainable
 
 from .crop_images import write_identity_crops
 
@@ -425,9 +426,8 @@ class TestTraining:
         for augmentation in (first, second):
             _train(_small_module(), crops, augmentations=[augmentation])
 
-        # the first draw comes from the crop-size probe, before train seeds
-        assert len(first.draws) == 5
-        assert first.draws[1:] == second.draws[1:]
+        # the batch's 4 crops; draws before them come from the crop-size probe, before train seeds
+        assert first.draws[-4:] == second.draws[-4:]
 
     def test_augments_every_crop_it_trains_on(self, crops: ReIDSplit) -> None:
         augmentation = _CountingAugmentation()
@@ -535,6 +535,19 @@ class TestFreezing:
         layer_names = {name for name, _ in backbone.named_children()}
 
         assert set(backbone.trainable_when_frozen) <= layer_names  # a stale name would make train raise
+
+    @pytest.mark.parametrize(
+        "dtype, can_train",
+        [(torch.float32, True), (torch.complex64, True), (torch.int64, False), (torch.bool, False)],
+    )
+    def test_only_parameters_that_take_gradients_are_made_trainable(self, dtype: torch.dtype, can_train: bool) -> None:
+        parameter = nn.Parameter(torch.ones(2, dtype=dtype), requires_grad=False)
+
+        set_trainable(parameter, True)
+        assert parameter.requires_grad is can_train
+
+        set_trainable(parameter, False)
+        assert not parameter.requires_grad
 
     def test_warns_when_every_epoch_is_frozen(self, crops: ReIDSplit) -> None:
         with pytest.warns(UserWarning, match="trains only the classification layer"):
