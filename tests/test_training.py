@@ -4,13 +4,16 @@
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
 
-"""``ReIDModel.train``: the recipe, freezing, the state a run leaves, the output folder, and input guards."""
+"""Tests of the ``ReIDModel.train`` recipe, freezing, validation, the state a run leaves, output folder and guards."""
 
 from __future__ import annotations
 
 import copy
 import csv
 import json
+import math
+import random
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -21,9 +24,11 @@ from PIL import Image
 from torch.optim.lr_scheduler import OneCycleLR, StepLR
 from torchvision.transforms import CenterCrop
 
-from reid import ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
+from reid import ReassociationProtocol, ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
 from reid.architectures import build_architecture
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE
+from reid.eval import EvaluationProtocol, RetrievalProtocol
+from reid.eval.metrics import ReIDMetrics
 
 from .crop_images import write_identity_crops, write_mot_crop
 
@@ -106,6 +111,63 @@ class _ConstantLoss(nn.Module):
 
     def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return outputs.sum() * 0 + self.value  # tied to the outputs, so train can call backward() on it
+
+
+def _set_validation_scores(
+    monkeypatch: pytest.MonkeyPatch,
+    scores: list[float | Exception],
+    metric: str = "map",
+    rank1: list[float] | None = None,
+) -> list[dict[str, torch.Tensor]]:
+    """Make ``train``'s validations return ``scores`` in order, so a test decides which epoch scores best.
+
+    ``scores[0]`` is the score before training and ``scores[e]`` the score after epoch ``e``. An exception in place of
+    a score is raised. ``rank1`` is reported after ``metric``, in the same order of epochs. Returns the list of the
+    model's weights at each validation, filled in as ``train`` runs and indexed the same way.
+    """
+    weights_after_epoch: list[dict[str, torch.Tensor]] = []
+
+    def validate(model: ReIDModel, *arguments: object) -> dict[str, float]:
+        epoch = len(weights_after_epoch)  # 0 before training, then 1, 2, ...
+        weights_after_epoch.append({name: value.clone() for name, value in model._backbone.state_dict().items()})
+        if isinstance(scores[epoch], Exception):
+            raise scores[epoch]
+        return {f"val/{metric}": scores[epoch], **({} if rank1 is None else {"val/rank1": rank1[epoch]})}
+
+    monkeypatch.setattr(ReIDModel, "_validate", validate)
+    return weights_after_epoch
+
+
+class _RandomLoss(nn.Module):
+    """A loss scaled by a draw from ``random`` and one from numpy, so a change in either state changes training."""
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return outputs.pow(2).sum() * random.random() * np.random.rand()
+
+
+class _HitsProtocol(EvaluationProtocol):
+    """A protocol of its own that reports one metric, ``hits``, and draws from ``random`` and numpy."""
+
+    metric_names = ("hits",)
+
+    def _build_query_gallery(
+        self, data: ReIDSplit, gallery: ReIDSplit | None = None
+    ) -> tuple[ReIDSplit, ReIDSplit, np.ndarray | None, dict]:
+        random.random()
+        np.random.rand()
+        return RetrievalProtocol()._build_query_gallery(data, gallery)
+
+    def metric_values(self, metrics: ReIDMetrics) -> dict[str, float]:
+        return {"hits": metrics.rank1}
+
+
+class _Rank1Retrieval(RetrievalProtocol):
+    """Retrieval without ``map``, the metric ``"auto"`` means for retrieval."""
+
+    metric_names = ("rank1",)
+
+    def metric_values(self, metrics: ReIDMetrics) -> dict[str, float]:
+        return {"rank1": metrics.rank1}
 
 
 class _RecordingLoss(_ConstantLoss):
@@ -322,8 +384,214 @@ class TestFreezing:
             _train(_osnet(), crops, epochs=1, freeze_backbone_epochs=1)
 
 
+class TestValidation:
+    """Validation during training, the epoch saved to ``best/`` and the training it doesn't change."""
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_scores_the_weights_before_training_on_val_data_against_val_gallery(self, crops: ReIDSplit) -> None:
+        query = ReIDSplit(image_paths=crops.image_paths[::4], pids=crops.pids[::4], camids=np.zeros(4, dtype=int))
+        gallery = ReIDSplit(  # the other 3 crops of each identity, from another camera
+            image_paths=[path for index, path in enumerate(crops.image_paths) if index % 4],
+            pids=np.repeat([0, 1, 2, 3], 3),
+            camids=np.ones(12, dtype=int),
+        )
+        model = _small_module()
+        before_training = model.evaluate(query, gallery, verbose=False).metrics
+
+        history = _train(model, crops, val_data=query, val_gallery=gallery)
+
+        assert history[0] == {
+            "epoch": 0,
+            **{f"val/{name}": value for name, value in before_training.items()},
+            "time": history[0]["time"],
+        }
+
+    def test_scores_with_the_val_protocol_passed(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        for track_id in (1, 2):
+            for frame in (0, 10):
+                write_mot_crop(tmp_path / "val", "a", track_id, frame)
+        val_crops = load_identity_folders(tmp_path / "val")  # 2 tracks of sequence a, at frames 0 and 10
+
+        history = _train(
+            _small_module(),
+            crops,
+            val_data=val_crops,
+            val_protocol=ReassociationProtocol(gap_frames=10, query_stride=10),
+        )
+
+        assert list(history[0].keys()) == ["epoch", "val/rank1", "val/mrr", "time"]  # the re-association metrics
+
+    @pytest.mark.parametrize(("checkpoint_metric", "best_epoch"), [("auto", 1), ("rank1", 2)])
+    def test_best_holds_the_best_epoch_and_the_model_ends_on_the_last(
+        self,
+        crops: ReIDSplit,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        checkpoint_metric: str,
+        best_epoch: int,
+    ) -> None:
+        # map, which "auto" means for retrieval, is highest after epoch 1, and rank1 after epoch 2
+        weights_after_epoch = _set_validation_scores(monkeypatch, [5.0, 30.0, 8.0, 20.0], rank1=[5.0, 10.0, 30.0, 20.0])
+        model = _osnet()
+
+        _train(
+            model,
+            crops,
+            epochs=3,
+            output_dir=tmp_path / "out",
+            val_data=crops,
+            checkpoint_metric=checkpoint_metric,
+        )
+
+        best = ReIDModel.from_pretrained(str(tmp_path / "out" / "best"), device="cpu")
+        torch.testing.assert_close(best._backbone.state_dict(), weights_after_epoch[best_epoch], rtol=0, atol=0)
+        torch.testing.assert_close(model._backbone.state_dict(), weights_after_epoch[3], rtol=0, atol=0)
+
+    def test_a_tie_goes_to_the_later_epoch(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        weights_after_epoch = _set_validation_scores(monkeypatch, [5.0, 20.0, 20.0])  # epochs 1 and 2 tie
+
+        _train(_osnet(), crops, epochs=2, output_dir=tmp_path / "out", val_data=crops)
+
+        best = ReIDModel.from_pretrained(str(tmp_path / "out" / "best"), device="cpu")
+        torch.testing.assert_close(best._backbone.state_dict(), weights_after_epoch[2], rtol=0, atol=0)
+
+    def test_writes_no_best_without_a_checkpoint_metric(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, checkpoint_metric=None)
+
+        assert not (tmp_path / "out" / "best").exists()
+
+    def test_validation_leaves_the_training_of_a_seed_unchanged(self, crops: ReIDSplit) -> None:
+        with_validation = _small_module()
+        without_validation = copy.deepcopy(with_validation)
+
+        # _HitsProtocol and _RandomLoss both draw from random and numpy, besides torch's draws
+        settings = {"epochs": 2, "embedding_loss": _RandomLoss()}
+        _train(with_validation, crops, val_data=crops, val_protocol=_HitsProtocol(), checkpoint_metric=None, **settings)
+        _train(without_validation, crops, **settings)
+
+        torch.testing.assert_close(
+            with_validation._backbone.state_dict(), without_validation._backbone.state_dict(), rtol=0, atol=0
+        )
+
+    def test_warns_when_training_made_the_model_worse(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        weights_after_epoch = _set_validation_scores(monkeypatch, [50.0, 10.0, 30.0])
+
+        with pytest.warns(UserWarning, match=r"scored val/map 50\.00, higher .* is epoch 2, at 30\.00, saved in best/"):
+            _train(_osnet(), crops, epochs=2, output_dir=tmp_path / "out", val_data=crops)
+
+        best = ReIDModel.from_pretrained(str(tmp_path / "out" / "best"), device="cpu")
+        torch.testing.assert_close(best._backbone.state_dict(), weights_after_epoch[2], rtol=0, atol=0)
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_picks_best_epoch_by_named_metric_of_custom_protocol(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        history = _train(
+            _small_module(),
+            crops,
+            output_dir=tmp_path / "out",
+            val_data=crops,
+            val_protocol=_HitsProtocol(),
+            checkpoint_metric="hits",
+        )
+
+        assert list(history[0]) == ["epoch", "val/hits", "time"]
+        assert (tmp_path / "out" / "best").is_dir()
+
+    def test_warns_when_no_epoch_has_comparable_score(
+        self,
+        crops: ReIDSplit,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, math.nan])
+
+        with pytest.warns(UserWarning, match="val/map was NaN after every epoch, .* best/ was not written") as caught:
+            _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops, verbose=True)
+
+        assert len(caught) == 1  # and none that names a best epoch
+        assert "saved in best/" not in capsys.readouterr().out
+        assert not (tmp_path / "out" / "best").exists()
+
+    def test_rejects_protocol_that_returns_other_metrics_than_it_names(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_HitsProtocol, "metric_names", ("hits", "misses"))
+
+        with pytest.raises(ValueError, match="_HitsProtocol.metric_values returned hits, .* are hits, misses"):
+            _train(
+                _small_module(),
+                crops,
+                output_dir=tmp_path / "out",
+                val_data=crops,
+                val_protocol=_HitsProtocol(),
+                checkpoint_metric="hits",
+            )
+
+        assert not (tmp_path / "out" / "last").exists()  # found before training
+        assert not (tmp_path / "out" / "metrics.csv").exists()
+
+    def test_no_worse_warning_when_best_epoch_ties_score_before_training(
+        self, crops: ReIDSplit, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_validation_scores(monkeypatch, [20.0, 20.0])
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="The weights before training scored")
+            _train(_small_module(), crops, val_data=crops)
+
+    def test_verbose_prints_scores_before_training_and_best_epoch(
+        self, crops: ReIDSplit, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 30.0, 8.0])
+
+        _train(_small_module(), crops, epochs=2, val_data=crops, verbose=True)
+
+        output = capsys.readouterr().out
+        assert "before training  val/map 5.00" in output
+        assert "best epoch 1  val/map 30.00" in output
+
+    @pytest.mark.parametrize(
+        ("settings", "ignored"),
+        [
+            (
+                {"val_protocol": ReassociationProtocol(), "checkpoint_metric": "mrr"},
+                "val_protocol and checkpoint_metric",
+            ),
+            ({"val_gallery": _missing_crops([0])}, "val_gallery"),
+        ],
+    )
+    def test_warns_that_validation_arguments_without_val_data_are_ignored(
+        self, crops: ReIDSplit, settings: dict[str, object], ignored: str
+    ) -> None:
+        with pytest.warns(UserWarning, match=f"^{ignored} will be ignored without val_data"):
+            _train(_small_module(), crops, **settings)
+
+    def test_run_without_validation_arguments_warns_of_none_ignored(self, crops: ReIDSplit) -> None:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*will be ignored")
+            _train(_small_module(), crops)
+
+    def test_failed_validation_keeps_weights_and_restores_model(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        weights_after_epoch = _set_validation_scores(monkeypatch, [5.0, RuntimeError("no scores")])
+        model = _osnet()
+
+        with pytest.raises(RuntimeError, match="no scores"):  # after epoch 1, with the backbone frozen
+            _train(model, crops, epochs=2, freeze_backbone_epochs=1, output_dir=tmp_path / "out", val_data=crops)
+
+        last = ReIDModel.from_pretrained(str(tmp_path / "out" / "last"), device="cpu")
+        torch.testing.assert_close(last._backbone.state_dict(), weights_after_epoch[1], rtol=0, atol=0)
+        assert not any(module.training for module in model._backbone.modules())
+        assert all(parameter.requires_grad for parameter in model._backbone.parameters())
+
+
 class TestOutputDir:
-    """``output_dir`` holds ``last/``, ``metrics.csv`` and ``training_config.json``."""
+    """``output_dir`` holds ``last/``, ``best/``, ``metrics.csv`` and ``training_config.json``."""
 
     def test_last_reloads_as_the_trained_model(self, run: Run) -> None:
         model, _, output_dir = run
@@ -348,6 +616,9 @@ class TestOutputDir:
 
         assert config == {
             "architecture": "osnet_x0_25",
+            "val_protocol": None,  # a run without val_data
+            "val_gallery": None,
+            "checkpoint_metric": None,
             "epochs": 2,
             "steps_per_epoch": 4,  # one pass over 16 crops in batches of 2 identities x 2 crops
             "identities_per_batch": 2,
@@ -378,6 +649,61 @@ class TestOutputDir:
             "num_crops": 16,
         }
 
+    def test_metrics_csv_has_every_column_with_validation(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        history = _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
+
+        with (tmp_path / "out" / "metrics.csv").open(encoding="utf-8") as file:
+            rows = list(csv.DictReader(file))
+
+        # the row before training has no lr or losses, yet the header lists them for the epochs after it
+        assert list(rows[0]) == list(history[1])
+        assert [{name: float(value) for name, value in row.items() if value} for row in rows] == history
+
+    def test_failed_validation_keeps_losses_of_its_epoch(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, RuntimeError("no scores")])
+
+        with pytest.raises(RuntimeError, match="no scores"):
+            _train(_small_module(), crops, epochs=2, output_dir=tmp_path / "out", val_data=crops)
+
+        with (tmp_path / "out" / "metrics.csv").open(encoding="utf-8") as file:
+            before_training, first_epoch = csv.DictReader(file)
+        assert before_training["epoch"] == "0"
+        assert first_epoch["epoch"] == "1"
+        assert float(first_epoch["train/loss"]) > 0
+        assert first_epoch["val/map"] == ""
+        assert "Validation failed after epoch 1/2" in caplog.text
+
+    @pytest.mark.filterwarnings("ignore:The weights before training scored")  # one step on random crops may score lower
+    def test_failed_first_epoch_leaves_folder_free_for_another_run(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError, match="missing/"):
+            _train(_small_module(), _missing_crops([0, 0, 1, 1]), output_dir=tmp_path / "out", val_data=crops)
+
+        _train(_small_module(), crops, output_dir=tmp_path / "out", val_data=crops)
+
+        assert (tmp_path / "out" / "last").is_dir()
+
+    @pytest.mark.parametrize("with_gallery", [False, True])
+    def test_training_config_records_the_validation_settings(
+        self, crops: ReIDSplit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_gallery: bool
+    ) -> None:
+        _set_validation_scores(monkeypatch, [5.0, 10.0], metric="mrr")
+
+        _train(
+            _small_module(),
+            crops,
+            output_dir=tmp_path / "out",
+            val_data=crops,
+            val_gallery=crops if with_gallery else None,
+            val_protocol=ReassociationProtocol(gap_frames=10),
+        )
+
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text())
+        assert config["val_protocol"] == "ReassociationProtocol(gap_frames=10, query_stride=60, distance='cosine')"
+        assert config["val_gallery"] is with_gallery
+        assert config["checkpoint_metric"] == "mrr"  # what "auto" means for re-association
+
     def test_training_config_leaves_out_the_crops_of_a_single_identity_sequence(self, tmp_path: Path) -> None:
         # The folder of the person alone in sequence a sorts first, so that person has ID 0 and the kept ones 1 and 2
         for sequence, track_id in [("a", 1), ("b", 2), ("b", 3)]:
@@ -398,7 +724,7 @@ class TestOutputDir:
         assert config["num_crops"] == 8
         assert config["steps_per_epoch"] == 2  # one pass over 8 crops in batches of 2 identities x 2 crops
 
-    @pytest.mark.parametrize("earlier_file", ["last/weights.safetensors", "metrics.csv"])
+    @pytest.mark.parametrize("earlier_file", ["last/weights.safetensors", "best/weights.safetensors", "metrics.csv"])
     def test_rejects_an_output_dir_holding_another_run(
         self, crops: ReIDSplit, tmp_path: Path, earlier_file: str
     ) -> None:
@@ -477,6 +803,49 @@ class TestInputGuards:
     def test_rejects_augmentations_that_change_the_crop_size(self) -> None:
         with pytest.raises(ValueError, match="augmentations give 32x32 crops, but the model's input size is 64x32"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), augmentations=[CenterCrop(32)])
+
+    @pytest.mark.parametrize("argument", ["val_data", "val_gallery"])
+    def test_rejects_a_val_data_folder_path(self, argument: str) -> None:
+        settings = {"val_data": _missing_crops([0, 0, 1, 1]), argument: "crops/val"}
+
+        with pytest.raises(TypeError, match=f"{argument} must be a ReIDSplit"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), **settings)
+
+    @pytest.mark.parametrize(
+        ("val_protocol", "message"),
+        [
+            (ReassociationProtocol, r"such as ReassociationProtocol\(\), not the class itself"),  # no parentheses
+            ("retrieval", "val_protocol must be an EvaluationProtocol, .* got str"),
+        ],
+    )
+    def test_rejects_a_val_protocol_passed_as_a_class(self, val_protocol: object, message: str) -> None:
+        with pytest.raises(TypeError, match=message):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                val_data=_missing_crops([0, 0, 1, 1]),
+                val_protocol=val_protocol,
+            )
+
+    @pytest.mark.parametrize(
+        ("val_protocol", "checkpoint_metric", "message"),
+        [
+            (RetrievalProtocol(), "mAP", "checkpoint_metric='mAP' isn't a metric of RetrievalProtocol"),
+            (_Rank1Retrieval(), "auto", "checkpoint_metric='map' isn't a metric of _Rank1Retrieval"),
+            (_HitsProtocol(), "auto", 'checkpoint_metric="auto" has no metric for _HitsProtocol'),
+        ],
+    )
+    def test_rejects_a_checkpoint_metric_the_protocol_does_not_report(
+        self, val_protocol: EvaluationProtocol, checkpoint_metric: str, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                val_data=_missing_crops([0, 0, 1, 1]),
+                val_protocol=val_protocol,
+                checkpoint_metric=checkpoint_metric,
+            )
 
     def test_rejects_crops_not_named_by_sequence_with_sample_per_sequence(self) -> None:
         with pytest.raises(ValueError, match="sample_per_sequence=True reads each crop's sequence from its path"):
