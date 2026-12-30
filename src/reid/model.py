@@ -329,7 +329,8 @@ class ReIDModel:
             embedding_loss_weight: Weight of ``embedding_loss`` in the total. ``0`` trains without it: the loss is not
                 computed and is logged as 0.0.
             augmentations: ``torchvision.transforms`` objects, run in order on the resized crop. ``RandomErasing``
-                runs after normalisation, since it works on tensors. ``()`` turns augmentation off.
+                runs after normalisation, since it works on tensors, so it can't share a container such as
+                ``RandomApply`` with other augmentations. ``()`` turns augmentation off.
             num_workers: Processes that load and augment crops. ``0`` does it in the main process.
             mixed_precision: Train in mixed precision, running most operations in float16 instead of float32, which
                 is faster and uses less memory. It runs only on CUDA and has no effect on other devices.
@@ -348,8 +349,8 @@ class ReIDModel:
                 ``freeze_backbone_epochs`` below 0, ``identities_per_batch`` or ``crops_per_identity`` below 2, or
                 ``train_data`` holds fewer identities than ``identities_per_batch``. Also if ``train`` can't step
                 ``lr_scheduler`` or it is a ``MultiplicativeLR`` after a warmup, ``lr_scheduler_kwargs`` come without
-                ``lr_scheduler``, ``trainable_when_frozen``
-                names a module the backbone doesn't have, the augmentations change the crop's size, or
+                ``lr_scheduler``, ``trainable_when_frozen`` names a module the backbone doesn't have, the augmentations
+                change the crop's size or put ``RandomErasing`` in a container with other augmentations, or
                 ``output_dir`` holds another run's ``last/`` or ``metrics.csv``.
             RuntimeError: If an epoch's mean ``train/loss`` is NaN or infinite. That epoch is neither saved to
                 ``last/`` nor added to ``metrics.csv``.
