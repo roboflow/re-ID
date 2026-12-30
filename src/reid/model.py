@@ -47,7 +47,7 @@ from reid.preprocessing import ReIDPreprocessing
 from reid.training.epoch import LOSS_NAMES, train_one_epoch
 from reid.training.losses import TripletLoss
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
-from reid.training.sampling import PKSampler, build_sequence_groups
+from reid.training.sampling import PKSampler, build_sequence_groups, drop_ungrouped_crops
 from reid.training.schedule import SCHEDULERS_TRAIN_CANNOT_STEP, build_lr_schedule_with_warmup
 from reid.training.transforms import build_train_transform
 
@@ -240,15 +240,10 @@ class ReIDModel:
         self,
         train_data: ReIDSplit,
         output_dir: str | Path | None = None,
-        val_data: ReIDSplit | None = None,
-        val_gallery: ReIDSplit | None = None,
-        val_protocol: EvaluationProtocol | None = None,
-        checkpoint_metric: str | None = "auto",
         epochs: int = 40,
         steps_per_epoch: int | None = None,
         identities_per_batch: int = 8,
         crops_per_identity: int = 4,
-        sample_per_sequence: bool = False,
         lr: float = 3e-4,
         warmup_epochs: int = 5,
         weight_decay: float = 5e-4,
@@ -270,6 +265,12 @@ class ReIDModel:
         mixed_precision: bool = True,
         seed: int = 42,
         verbose: bool = True,
+        *,
+        val_data: ReIDSplit | None = None,
+        val_gallery: ReIDSplit | None = None,
+        val_protocol: EvaluationProtocol | None = None,
+        checkpoint_metric: str | None = "auto",
+        sample_per_sequence: bool = False,
     ) -> list[dict[str, float]]:
         """Fine-tune this model on identity crops in place on its ``device``, and return each epoch's losses and scores.
 
@@ -299,27 +300,12 @@ class ReIDModel:
             train_data: Training crops and their person IDs, for example from ``load_identity_folders``.
             output_dir: Folder for ``last/``, ``best/``, ``metrics.csv`` and ``training_config.json``. ``None`` writes
                 nothing.
-            val_data: Validation crops and their person IDs, scored before training and after every epoch. With
-                ``val_gallery``, the query crops and their person IDs. ``None`` trains without validation.
-            val_gallery: Gallery crops and their person IDs, for a validation set that comes with its own query and
-                gallery. ``None`` lets ``val_protocol`` split ``val_data`` into both.
-            val_protocol: How validation is scored, as in ``evaluate``, such as a ``RetrievalProtocol`` or a
-                ``ReassociationProtocol``. ``None`` means ``RetrievalProtocol()``.
-            checkpoint_metric: Metric that picks the epoch saved to ``best/``, by the name the protocol reports it
-                under, such as ``"rank1"``. ``"auto"`` means ``"map"`` for ``RetrievalProtocol`` and ``"mrr"`` for
-                ``ReassociationProtocol``, and another protocol needs its metric named. ``None`` scores every epoch
-                and writes no ``best/``.
             epochs: Number of epochs.
             steps_per_epoch: Batches per epoch. ``None`` makes an epoch as many batches as the crops fill,
-                ``len(train_data) // (identities_per_batch * crops_per_identity)`` and at least 1.
+                ``len(train_data) // (identities_per_batch * crops_per_identity)`` and at least 1. Crops that
+                ``sample_per_sequence`` leaves out don't count.
             identities_per_batch: Identities in a batch, at least 2.
             crops_per_identity: Crops of each identity in a batch, at least 2.
-            sample_per_sequence: Build every batch from one sequence, for tracking crops where a person ID only
-                holds inside its sequence. The sequence is read from each crop's path,
-                ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches`` names it. A sequence with
-                fewer than ``identities_per_batch`` identities gives smaller batches, so an epoch sees fewer crops
-                than one pass. A sequence with a single identity is left out, with a warning. ``False`` mixes
-                sequences.
             lr: Learning rate after the warmup.
             warmup_epochs: Epochs of linear warmup, where epoch ``i`` trains at ``lr * i / warmup_epochs``.
                 ``0`` starts at ``lr``.
@@ -353,6 +339,24 @@ class ReIDModel:
                 run.
             verbose: Show a progress bar with the epoch's mean loss so far, and print one line after each epoch. With
                 ``val_data`` and a ``checkpoint_metric``, also print the best epoch and its score at the end.
+            val_data: Validation crops and their person IDs, scored before training and after every epoch. With
+                ``val_gallery``, the query crops and their person IDs. ``None`` trains without validation.
+            val_gallery: Gallery crops and their person IDs, for a validation set that comes with its own query and
+                gallery. ``None`` lets ``val_protocol`` split ``val_data`` into both.
+            val_protocol: How validation is scored, as in ``evaluate``, such as a ``RetrievalProtocol`` or a
+                ``ReassociationProtocol``. ``None`` means ``RetrievalProtocol()``.
+            checkpoint_metric: Metric that picks the epoch saved to ``best/``, by the name the protocol reports it
+                under, such as ``"rank1"``. ``"auto"`` means ``"map"`` for ``RetrievalProtocol`` and ``"mrr"`` for
+                ``ReassociationProtocol``, and another protocol needs its metric named. ``None`` scores every epoch
+                and writes no ``best/``.
+            sample_per_sequence: Build every batch from one sequence, for tracking crops where a person ID only
+                holds inside its sequence. The sequence is read from each crop's path,
+                ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches`` names it. Each sequence
+                needs its own person IDs, as ``load_identity_folders`` gives them. A sequence with fewer than
+                ``identities_per_batch`` identities gives smaller batches, so an epoch sees fewer crops than one
+                pass. A sequence with a single identity is left out, with a warning. Its crops don't count in the
+                epoch's length, and its person gets no output in the classification layer. ``False`` mixes
+                sequences.
 
         Returns:
             One dict per epoch with ``epoch``, ``lr`` (the learning rate the epoch trained at), ``train/loss`` (the
@@ -366,16 +370,16 @@ class ReIDModel:
             TypeError: If ``train_data`` or ``val_data`` is not a ``ReIDSplit``, or, with ``val_data``,
                 ``val_gallery`` is not a ``ReIDSplit`` or ``val_protocol`` is not an ``EvaluationProtocol`` instance.
             ValueError: If ``epochs`` or ``steps_per_epoch`` is below 1, ``warmup_epochs`` or
-                ``freeze_backbone_epochs`` below 0, ``identities_per_batch`` or ``crops_per_identity`` below 2, or
-                ``train_data`` holds fewer identities than ``identities_per_batch``. Also if ``train`` can't step
-                ``lr_scheduler``, ``lr_scheduler_kwargs`` come without ``lr_scheduler``, ``trainable_when_frozen``
-                names a module the backbone doesn't have, the augmentations change the crop's size, or
-                ``output_dir`` holds another run's ``last/``, ``best/`` or ``metrics.csv``. With
-                ``sample_per_sequence``, also if a crop's path doesn't name its sequence or no sequence holds 2
-                identities. With ``val_data``, also if ``checkpoint_metric`` isn't a metric of ``val_protocol``, or
-                is ``"auto"`` with a protocol other than ``RetrievalProtocol`` or ``ReassociationProtocol``, or if
-                ``evaluate`` raises at any validation, such as on non-finite embeddings after an epoch diverges, which
-                ends the run.
+                ``freeze_backbone_epochs`` below 0, or ``identities_per_batch`` or ``crops_per_identity`` below 2. Also
+                if ``train`` can't step ``lr_scheduler``, ``lr_scheduler_kwargs`` come without ``lr_scheduler``,
+                ``trainable_when_frozen`` names a module the backbone doesn't have, the augmentations change the
+                crop's size, or ``output_dir`` holds another run's ``last/``, ``best/`` or ``metrics.csv``. Without
+                ``sample_per_sequence``, also if ``train_data`` holds fewer identities than ``identities_per_batch``.
+                With it, also if a crop's path doesn't name its sequence, a person ID has crops in more than one
+                sequence, or no sequence holds 2 identities. With ``val_data``, also if ``checkpoint_metric`` isn't a
+                metric of ``val_protocol``, or is ``"auto"`` with a protocol other than ``RetrievalProtocol`` or
+                ``ReassociationProtocol``, or if ``evaluate`` raises at any validation, such as on non-finite
+                embeddings after an epoch diverges, which ends the run.
         """
         # Validate with RetrievalProtocol unless told otherwise
         if val_data is not None and val_protocol is None:
@@ -399,6 +403,7 @@ class ReIDModel:
             lr_scheduler,
             lr_scheduler_kwargs,
             freeze_backbone_epochs,
+            sample_per_sequence=sample_per_sequence,
         )
         transform = build_train_transform(self._preprocessing, augmentations)
 
@@ -411,9 +416,16 @@ class ReIDModel:
         np.random.seed(seed)
         torch.manual_seed(seed)
 
+        # Drop the crops of sequences with a single identity, which no batch uses, so nothing below counts them
+        groups = None
+        if sample_per_sequence:
+            groups = build_sequence_groups(train_data.image_paths, train_data.pids)
+            train_data = drop_ungrouped_crops(train_data, groups)
+
         # Batches of identities_per_batch identities with crops_per_identity crops each
         identities, labels = np.unique(train_data.pids, return_inverse=True)
-        groups = build_sequence_groups(train_data.image_paths, labels) if sample_per_sequence else None
+        # The sampler draws labels, so turn the person IDs in the groups into labels
+        groups = [np.searchsorted(identities, group).tolist() for group in groups] if groups is not None else None
         if steps_per_epoch is None:
             num_batches = max(1, len(train_data) // (identities_per_batch * crops_per_identity))
         else:
@@ -594,6 +606,8 @@ class ReIDModel:
         lr_scheduler: type[LRScheduler] | None,
         lr_scheduler_kwargs: dict[str, object] | None,
         freeze_backbone_epochs: int,
+        *,
+        sample_per_sequence: bool,
     ) -> None:
         """Raise if the arguments of ``ReIDModel.train`` can't make a run, and warn about runs that would surprise."""
         if not isinstance(train_data, ReIDSplit):
@@ -614,8 +628,9 @@ class ReIDModel:
         # The embedding loss compares crops of one identity with crops of others, so a batch needs 2 of each.
         validate_int_at_least(identities_per_batch, "identities_per_batch", 2)
         validate_int_at_least(crops_per_identity, "crops_per_identity", 2)
+        # With sample_per_sequence, a small sequence gives smaller batches, and build_sequence_groups checks its size
         num_identities = len(np.unique(train_data.pids))
-        if num_identities < identities_per_batch:
+        if not sample_per_sequence and num_identities < identities_per_batch:
             raise ValueError(
                 f"identities_per_batch={identities_per_batch} needs at least {identities_per_batch} identities in "
                 f"train_data, got {num_identities}."
