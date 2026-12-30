@@ -197,7 +197,8 @@ def resolve_load_plan(
        :func:`reid.catalog.resolve_model_card` (alias, ``ReIDModel.save``
        directory, HF repo, or ``http(s)://`` folder URL). When ``architecture`` is explicitly overridden,
        the override wins (with a warning); the card's weights and preprocessing
-       are retained.
+       are retained. A module of the class ``ReIDModel.save`` recorded is not an override, so
+       it loads without the warning and the weights must match it in full.
     2. **Bare weights file** — ``source`` is a local path or ``hf://`` / ``gd://`` / ``http(s)://``
        URL that does not resolve to a model card; ``architecture`` is required.
 
@@ -208,17 +209,39 @@ def resolve_load_plan(
         ``required_match_fraction`` when set.
 
     Raises:
-        ValueError: For a bare weights file without ``architecture``, or a local directory that is missing
-            ``reid_config.json``.
+        ValueError: For a bare weights file without ``architecture``, a local directory that is missing
+            ``reid_config.json``, or a folder recording an unregistered architecture, such as the class name of your
+            own module, loaded without ``architecture``.
     """
+    from reid.architectures import list_architectures
     from reid.catalog import resolve_model_card
 
     resolved = resolve_model_card(source)
     if resolved is not None:
         card, config_preprocessing = resolved
-        arch_overridden = False
-        if architecture is not None and architecture != card.architecture:
-            arch_overridden = True
+        # save records a model built from a module by its class name, which only that module can rebuild. An
+        # unregistered name may also be a typo or come from a newer release, and the folder cannot tell which.
+        if (
+            architecture is None
+            and card.architecture not in list_architectures()
+            and not card.architecture.startswith("timm:")
+        ):
+            raise ValueError(
+                f"The folder {source!r} records the architecture {card.architecture!r}, which is not a registered "
+                f"name. If the model was built from your own module {card.architecture}, pass that module to load it, "
+                f"as from_pretrained(folder, architecture={card.architecture}(...)). Otherwise the name is misspelled "
+                f"or comes from a newer reid release. Registered names are {list_architectures()}, and timm models "
+                "are 'timm:<name>'."
+            )
+        # Whether the architecture passed replaces the one the folder records
+        if architecture is None:
+            overridden = False
+        elif isinstance(architecture, nn.Module):
+            # save records a model built from a module by its class name
+            overridden = type(architecture).__name__ != card.architecture
+        else:
+            overridden = architecture != card.architecture
+        if overridden:
             warnings.warn(
                 f"Overriding architecture {card.architecture!r} resolved for "
                 f"{source!r} with {architecture!r}. The card's weights and "
@@ -227,10 +250,8 @@ def resolve_load_plan(
                 UserWarning,
                 stacklevel=3,
             )
-            resolved_arch: str | nn.Module = architecture
-        else:
-            resolved_arch = card.architecture
-        required_fraction = _MISMATCH_FRACTION if arch_overridden else 1.0
+        resolved_arch: str | nn.Module = card.architecture if architecture is None else architecture
+        required_fraction = _MISMATCH_FRACTION if overridden else 1.0
         return LoadPlan(
             resolved_arch,
             card.weights,
@@ -319,7 +340,10 @@ def load_state_dict(
     label: str | None = None,
     allow_pickle: bool = True,
 ) -> None:
-    """Load ``path`` into ``module`` by name and shape (classifier keys skipped).
+    """Load ``path`` into ``module`` by name and shape.
+
+    Classifier keys are skipped and wrapper prefixes such as ``module.`` removed, unless a remapper applies or the
+    file's keys are exactly the module's own, as ``ReIDModel.save`` writes them.
 
     The matched fraction and the missing/unexpected key lists are logged. A
     partial load (missing or unexpected keys) emits a ``UserWarning``. When
@@ -334,7 +358,8 @@ def load_state_dict(
             :func:`reid.architectures.checkpoint_remap_for_architecture`.
             Ignored when ``remap`` is passed explicitly.
         drop_prefixes: Key prefixes to skip (e.g. classifier heads). Used only
-            when neither ``architecture`` nor ``remap`` supplies a remapper.
+            when neither ``architecture`` nor ``remap`` supplies a remapper and
+            the file's keys differ from the module's own.
         remap: Optional key remapper applied instead of the default prefix rules.
             When set, takes precedence over ``architecture``.
         warn_threshold: Below this matched fraction the warning treats the load
@@ -358,9 +383,13 @@ def load_state_dict(
 
     state_dict = _read_state_dict(path, device, allow_pickle=allow_pickle)
 
+    target = module.state_dict()
     cleaned: dict
     if remap is not None:
         cleaned = remap(state_dict)
+    elif state_dict.keys() == target.keys():
+        # A child of the module may be named encoder, model, module or classifier, so these are not wrappers here
+        cleaned = state_dict
     else:
         cleaned = {}
         for k, v in state_dict.items():
@@ -369,7 +398,6 @@ def load_state_dict(
                 continue
             cleaned[key] = v
 
-    target = module.state_dict()
     matched: dict = {}
     unexpected: list[str] = []
     for k, v in cleaned.items():
@@ -383,7 +411,8 @@ def load_state_dict(
 
     missing = [k for k in target if k not in matched]
     total = len(target)
-    matched_fraction = len(matched) / total if total else 0.0
+    # A module without weights, such as pooling alone, matches only a file without weights
+    matched_fraction = len(matched) / total if total else float(not state_dict)
     summary = (
         f"loaded {len(matched)}/{total} params ({matched_fraction:.0%}); "
         f"{len(missing)} missing, {len(unexpected)} unused"

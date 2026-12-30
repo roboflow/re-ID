@@ -25,7 +25,7 @@ Run the tests before you start, so you can tell a new failure from an old one. R
 ```
 src/reid/
 ├── __init__.py        — public API; kept small on purpose
-├── model.py           — ReIDModel: from_pretrained, extract_embeddings, evaluate, save
+├── model.py           — ReIDModel: from_pretrained, extract_embeddings, evaluate, train, save
 ├── catalog.py         — pretrained names (ALIASES), ModelCard, reid_config.json
 ├── loaders.py         — downloads, weights cache, state-dict loading, load-plan resolution
 ├── preprocessing.py   — ReIDPreprocessing: resize, normalization, color order
@@ -33,7 +33,8 @@ src/reid/
 ├── checks.py          — input checks shared by data and eval
 ├── architectures/     — OSNet, FastReID SBS and timm backbones; registry.py builds them by name
 ├── data/              — ReIDSplit, benchmark loaders, identity folders, MOT crops
-└── eval/              — distance_matrix, metrics, evaluation protocols
+├── eval/              — distance_matrix, metrics, evaluation protocols
+└── training/          — the parts of ReIDModel.train: epoch, losses, sampler, schedule, augmentation, output files
 ```
 
 `from_pretrained` works in three steps: `resolve_load_plan` turns the source into an architecture, weights and preprocessing; `resolve_weights` finds or downloads the file; `load_state_dict` copies matching tensors and enforces the required share.

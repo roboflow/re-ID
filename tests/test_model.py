@@ -17,6 +17,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import urllib.error
@@ -36,7 +37,7 @@ from torchvision.transforms import Compose, Normalize, Resize, ToTensor
 
 import reid.catalog
 from reid import ReIDModel
-from reid.architectures import build_architecture, default_preprocessing_for_architecture
+from reid.architectures import build_architecture, default_preprocessing_for_architecture, list_architectures
 from reid.architectures.fastreid_sbs import FASTREID_SBS_ARCHITECTURE, FastReIDSBSResNeSt50
 from reid.catalog import (
     FASTREID_MOT17_SBS50,
@@ -89,6 +90,15 @@ def _tiny_encoder():
             return x.flatten(1)[:, :16]
 
     return _TinyEncoder()
+
+
+def _module_with_child(name: str) -> nn.Module:
+    class _NamedChild(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_module(name, nn.Linear(4, 2))
+
+    return _NamedChild()
 
 
 def _assert_full_load_logged(caplog: pytest.LogCaptureFixture) -> None:
@@ -285,6 +295,12 @@ class TestLoaders:
         original, restored = model._backbone.state_dict(), reloaded._backbone.state_dict()
         assert all(torch.equal(original[key], restored[key]) for key in original)
 
+    def test_unregistered_architecture_in_a_folder_lists_the_registered_names(self, tmp_path) -> None:
+        (tmp_path / "reid_config.json").write_text(json.dumps({"architecture": "not_a_backbone"}), encoding="utf-8")
+
+        with pytest.raises(ValueError, match=re.escape(list_architectures()[0])):
+            ReIDModel.from_pretrained(str(tmp_path), device="cpu")
+
     def test_missing_local_path_raises(self) -> None:
         with pytest.raises(FileNotFoundError, match="Weights file not found"):
             resolve_weights("/nonexistent/path/to/weights.pth")
@@ -471,6 +487,20 @@ class TestLoaders:
         finally:
             os.unlink(tmp_path)
 
+    def test_wrapper_prefix_and_classifier_keys_are_still_cleaned(self) -> None:
+        source, target = nn.Linear(4, 2), nn.Linear(4, 2)
+        checkpoint = {f"module.{key}": value for key, value in source.state_dict().items()}
+        checkpoint["module.classifier.weight"] = torch.zeros(3, 2)
+        tmp_path = _save_checkpoint(checkpoint)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                load_state_dict(target, tmp_path, torch.device("cpu"), required_match_fraction=1.0)
+            for key, value in source.state_dict().items():
+                torch.testing.assert_close(target.state_dict()[key], value)
+        finally:
+            os.unlink(tmp_path)
+
     def test_osnet_backbone_loads_with_full_match(self, tmp_path, caplog: pytest.LogCaptureFixture) -> None:
         """Inference OSNet has no classifier, so strict checkpoint loads succeed."""
         source = build_architecture("osnet_x0_25")
@@ -583,6 +613,22 @@ class TestModelSmoke:
 class TestExtractContract:
     """Extraction parity, batching, eval mode, and raw-embedding behavior."""
 
+    @pytest.mark.parametrize(
+        "architecture, embedding_dim",
+        [
+            ("osnet_x0_25", 512),
+            ("timm:mobilenetv3_large_100", 1280),  # its num_features attribute says 960
+        ],
+    )
+    def test_embedding_dim_is_the_length_of_the_embeddings(self, architecture: str, embedding_dim: int) -> None:
+        model = ReIDModel(architecture, device="cpu")
+        frame = np.zeros((256, 128, 3), dtype=np.uint8)
+        detections = sv.Detections(xyxy=np.array([[0.0, 0.0, 128.0, 256.0]]))
+
+        embeddings = model.extract_embeddings(detections, frame)
+
+        assert model.embedding_dim == embeddings.shape[1] == embedding_dim
+
     def _tiny_model(self, preprocessing):
         return ReIDModel(_tiny_encoder(), preprocessing=preprocessing, device="cpu")
 
@@ -689,6 +735,41 @@ class TestRoundTrip:
         embs_a = model_a.extract_embeddings(dets, frame)
         embs_b = model_b.extract_embeddings(dets, frame)
         np.testing.assert_allclose(embs_a, embs_b, atol=1e-5)
+
+    @pytest.mark.parametrize("child", ["encoder", "model", "module", "classifier"])
+    def test_own_module_reloads_with_the_same_weights(self, tmp_path, child: str) -> None:
+        saved = ReIDModel(_module_with_child(child), device="cpu")
+        saved.save(str(tmp_path))
+
+        # A fresh instance starts from other random weights, so equal values come from the file
+        reloaded = ReIDModel.from_pretrained(str(tmp_path), architecture=_module_with_child(child), device="cpu")
+
+        original, restored = saved._backbone.state_dict(), reloaded._backbone.state_dict()
+        assert original.keys() == restored.keys()
+        for key, value in original.items():
+            torch.testing.assert_close(restored[key], value)
+
+    def test_module_without_weights_reloads(self, tmp_path) -> None:
+        def pooling() -> nn.Module:
+            return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+        saved = ReIDModel(pooling(), device="cpu")
+        saved.save(str(tmp_path))
+
+        reloaded = ReIDModel.from_pretrained(str(tmp_path), architecture=pooling(), device="cpu")
+
+        frame = np.random.default_rng(0).integers(0, 256, (256, 128, 3), dtype=np.uint8)
+        dets = sv.Detections(xyxy=np.array([[0, 0, 128, 256]], dtype=np.float32))
+        np.testing.assert_allclose(reloaded.extract_embeddings(dets, frame), saved.extract_embeddings(dets, frame))
+
+    @pytest.mark.filterwarnings("ignore:Only loaded 0/0")
+    def test_module_without_weights_rejects_a_file_with_weights(self, tmp_path: Path) -> None:
+        weights = tmp_path / "unrelated.pth"
+        torch.save(nn.Linear(4, 2).state_dict(), weights)
+        pooling = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+        with pytest.raises(ValueError, match="matched only 0 of 0"):
+            ReIDModel.from_pretrained(str(weights), architecture=pooling, device="cpu")
 
 
 @pytest.mark.slow

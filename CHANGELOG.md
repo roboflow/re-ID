@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### 🚀 Added
 
+- **Train a model.** `ReIDModel.train(train_data)` fine-tunes the model on a `ReIDSplit` with a classification and an embedding loss, and returns each epoch's losses. With `output_dir`, it saves the model and `metrics.csv` after every epoch. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **Triplet loss.** `TripletLoss(margin=0.3)` is the default embedding loss of `ReIDModel.train`; pass your own with `embedding_loss`. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **Embedding length.** `ReIDModel.embedding_dim` gives the length of the embeddings a model returns. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **Quiet saves.** `ReIDModel.save(directory, verbose=False)` does not log the folder. ([#32](https://github.com/roboflow/re-ID/pull/32))
 - **Benchmark train and validation loaders.** `load_market1501_train`, `load_msmt17_train` and `load_msmt17_val` each return one `ReIDSplit`; Market-1501 has no validation split of its own. ([#31](https://github.com/roboflow/re-ID/pull/31))
 - **Split by person.** `ReIDSplit.train_val_split(num_val_identities, seed=0)` divides a split into training and validation splits that share no person. ([#31](https://github.com/roboflow/re-ID/pull/31))
 - **Explicit re-association gallery.** `ReIDModel.evaluate(data, gallery, protocol=ReassociationProtocol())` takes queries from `data` and their candidates from `gallery`. ([#31](https://github.com/roboflow/re-ID/pull/31))
@@ -16,6 +20,14 @@ All notable changes to this project are documented in this file.
 - **Junk gallery images are not candidates.** Re-association skips junk gallery images when it builds candidates. Data in which every image has the default junk ID `-1` now raises an error; if `-1` is a real person in your data, build the `ReIDSplit` with `gallery_junk_pids=frozenset()`. ([#31](https://github.com/roboflow/re-ID/pull/31))
 - **Clearer loader errors.** The Market-1501 and MSMT17 loaders raise a clear error when a folder or list holds no images, or an MSMT17 list entry is malformed. An empty folder or list used to load as an empty split; check the dataset path if you now see this error. ([#31](https://github.com/roboflow/re-ID/pull/31))
 - **New runtime dependency:** `pydeprecate>=0.9.0`. ([#31](https://github.com/roboflow/re-ID/pull/31))
+- **New runtime dependency:** `tqdm>=4.42.1`. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **Newer PyTorch required.** `reid` now needs `torch>=2.3` and `torchvision>=0.18`, up from 2.0 and 0.15. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **Clearer error for an unknown architecture.** Loading a saved folder whose `reid_config.json` names an unregistered architecture now says that the name may be your own module's class, and lists the registered names. ([#32](https://github.com/roboflow/re-ID/pull/32))
+
+### 🔧 Fixed
+
+- **Saved custom modules reload.** `from_pretrained(folder, architecture=module)` now loads a folder saved from your own `nn.Module` when its layers have names such as `model`, `encoder` or `classifier`, and when it has no weights at all. ([#32](https://github.com/roboflow/re-ID/pull/32))
+- **`save` handles shared weights.** `ReIDModel.save` no longer fails on a module whose layers share one weight tensor, or whose weights are not contiguous in memory. ([#32](https://github.com/roboflow/re-ID/pull/32))
 
 ### 🗑️ Deprecated
 
