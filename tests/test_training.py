@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import csv
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
-from torch.optim.lr_scheduler import OneCycleLR, StepLR
+from torch.optim.lr_scheduler import LRScheduler, MultiplicativeLR, OneCycleLR, StepLR
 from torchvision.transforms import CenterCrop
 
 from reid import ReIDModel, ReIDPreprocessing, ReIDSplit, load_identity_folders
@@ -36,6 +37,18 @@ def _osnet() -> ReIDModel:
 def _small_backbone() -> nn.Sequential:
     """One convolution with an 8-number embedding and no ``trainable_when_frozen``."""
     return nn.Sequential(nn.Conv2d(3, 8, 3), nn.BatchNorm2d(8), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+
+def _tied_backbone() -> nn.Sequential:
+    """Two convolutions that share one weight tensor."""
+    first, second = nn.Conv2d(3, 3, 3), nn.Conv2d(3, 3, 3)
+    second.weight = first.weight
+    return nn.Sequential(first, second, nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+
+def _channels_last_backbone() -> nn.Sequential:
+    """``_small_backbone`` in the ``channels_last`` memory format, so its convolution's weight is not contiguous."""
+    return _small_backbone().to(memory_format=torch.channels_last)
 
 
 def _small_module() -> ReIDModel:
@@ -87,6 +100,20 @@ def run(tmp_path_factory: pytest.TempPathFactory) -> Run:
     return model, history, root / "out"
 
 
+class _CachingBackbone(nn.Module):
+    """A backbone that builds a tensor on its first forward pass and multiplies every embedding by it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.features = _small_backbone()
+        self.scale: torch.Tensor | None = None
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        if self.scale is None:
+            self.scale = torch.ones(1, 8)
+        return self.features(images) * self.scale  # backward() needs the cached tensor
+
+
 class _ConstantLoss(nn.Module):
     """A loss that is always ``value``, to tell which loss ``train`` used."""
 
@@ -96,6 +123,38 @@ class _ConstantLoss(nn.Module):
 
     def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return outputs.sum() * 0 + self.value  # tied to the outputs, so train can call backward() on it
+
+
+class _FailingLoss(nn.Module):
+    """A loss that must not be called."""
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        raise AssertionError("a loss with weight 0 was computed")
+
+
+class _ScaledLoss(nn.Module):
+    """Cross-entropy times a learnable ``scale``, so it has a parameter of its own to train."""
+
+    def __init__(self, scale: nn.Parameter | None = None) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(())) if scale is None else scale
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        # works as either loss: the embeddings are scored like the classification layer's outputs
+        return nn.functional.cross_entropy(outputs, labels) * self.scale
+
+
+class _DivergingLoss(nn.Module):
+    """Cross-entropy on the first call and NaN after it, like a run that diverges in its second one-batch epoch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, outputs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        loss = nn.functional.cross_entropy(outputs, labels)
+        return loss if self.calls == 1 else loss * float("nan")
 
 
 class TestTraining:
@@ -155,14 +214,34 @@ class TestTraining:
         assert [row["lr"] for row in history] == pytest.approx(expected_lr)
 
     @pytest.mark.parametrize(
-        "warmup_epochs, expected_lr",
+        "lr_scheduler, lr_scheduler_kwargs, warmup_epochs, expected_lr",
         [
-            pytest.param(2, [0.5, 1, 1, 0.5, 0.25], id="after-a-2-epoch-warmup"),
-            pytest.param(0, [1, 0.5, 0.25, 0.125, 0.0625], id="from-the-first-epoch-without-warmup"),
+            pytest.param(
+                StepLR, {"step_size": 1, "gamma": 0.5}, 2, [0.5, 1, 1, 0.5, 0.25], id="after-a-2-epoch-warmup"
+            ),
+            pytest.param(
+                StepLR,
+                {"step_size": 1, "gamma": 0.5},
+                0,
+                [1, 0.5, 0.25, 0.125, 0.0625],
+                id="from-the-first-epoch-without-warmup",
+            ),
+            pytest.param(
+                MultiplicativeLR,
+                {"lr_lambda": lambda epoch: 0.5},
+                0,
+                [1, 0.5, 0.25, 0.125, 0.0625],
+                id="multiplicative-without-warmup",
+            ),
         ],
     )
     def test_lr_scheduler_takes_over_after_the_warmup(
-        self, crops: ReIDSplit, warmup_epochs: int, expected_lr: list[float]
+        self,
+        crops: ReIDSplit,
+        lr_scheduler: type[LRScheduler],
+        lr_scheduler_kwargs: dict[str, object],
+        warmup_epochs: int,
+        expected_lr: list[float],
     ) -> None:
         history = _train(
             _small_module(),
@@ -170,11 +249,11 @@ class TestTraining:
             epochs=5,
             warmup_epochs=warmup_epochs,
             lr=1.0,
-            lr_scheduler=StepLR,
-            lr_scheduler_kwargs={"step_size": 1, "gamma": 0.5},
+            lr_scheduler=lr_scheduler,
+            lr_scheduler_kwargs=lr_scheduler_kwargs,
         )
 
-        # StepLR starts at lr in the first epoch after the warmup, then halves it after every epoch
+        # each scheduler starts at lr in the first epoch after the warmup, then halves it after every epoch
         assert [row["lr"] for row in history] == pytest.approx(expected_lr)
 
     def test_warns_when_the_warmup_is_longer_than_the_run(self, crops: ReIDSplit) -> None:
@@ -194,6 +273,47 @@ class TestTraining:
         )
 
         assert built_with == [{"lr": 0.1, "weight_decay": 0.0, "momentum": 0.9}]
+
+    @pytest.mark.parametrize("argument", ["classification_loss", "embedding_loss"])
+    def test_trains_the_parameters_of_a_loss(self, crops: ReIDSplit, argument: str) -> None:
+        loss = _ScaledLoss()
+
+        _train(_small_module(), crops, lr=0.1, **{argument: loss})
+
+        assert loss.scale.item() != 1.0
+
+    @pytest.mark.filterwarnings("error:optimizer contains a parameter group with duplicate parameters")
+    @pytest.mark.parametrize("same_module", [True, False], ids=["one-loss-passed-twice", "two-sharing-a-parameter"])
+    def test_losses_may_share_parameters(self, crops: ReIDSplit, same_module: bool) -> None:
+        first = _ScaledLoss()
+        second = first if same_module else _ScaledLoss(first.scale)
+
+        _train(_small_module(), crops, lr=0.1, classification_loss=first, embedding_loss=second)
+
+        assert first.scale.item() != 1.0
+
+    def test_trains_a_module_that_caches_a_tensor_on_its_first_pass(self, crops: ReIDSplit) -> None:
+        backbone = _CachingBackbone()
+        model = ReIDModel(backbone, preprocessing=ReIDPreprocessing(input_size=(64, 32)), device="cpu")
+        weight_before = backbone.features[0].weight.detach().clone()
+
+        _train(model, crops)  # train's first pass through the backbone only measures the embedding's length
+
+        assert not torch.equal(weight_before, backbone.features[0].weight)
+
+    def test_skips_junk_images_with_a_warning(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        with_junk = ReIDSplit(
+            image_paths=[*crops.image_paths, "missing/junk-0.jpg", "missing/junk-1.jpg"],  # loading one would raise
+            pids=np.append(crops.pids, [-1, -1]),
+            camids=np.append(crops.camids, [0, 0]),
+        )
+
+        with pytest.warns(UserWarning, match="Skipping 2 of the 18 images, whose person IDs -1") as warned:
+            _train(_small_module(), with_junk, steps_per_epoch=None, output_dir=tmp_path / "out")
+
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text())
+        assert (config["num_identities"], config["num_crops"], config["steps_per_epoch"]) == (4, 16, 4)
+        assert [warning.filename for warning in warned if "Skipping" in str(warning.message)] == [__file__]
 
     def test_same_seed_repeats_the_run(self, crops: ReIDSplit) -> None:
         first = _small_module()
@@ -218,6 +338,23 @@ class TestTraining:
         assert history[0]["train/loss"] == pytest.approx(29.0)  # 2 x 7 + 3 x 5
         assert history[0]["train/classification_loss"] == pytest.approx(7.0)  # each part is logged before its weight
         assert history[0]["train/embedding_loss"] == pytest.approx(5.0)
+
+    @pytest.mark.filterwarnings("ignore:freeze_backbone_epochs=1 is at least epochs=1")
+    @pytest.mark.parametrize("frozen_epochs", [0, 1], ids=["every-layer-trains", "frozen-backbone"])
+    @pytest.mark.parametrize(
+        "unused",
+        [["classification_loss"], ["embedding_loss"], ["classification_loss", "embedding_loss"]],
+        ids=["classification", "embedding", "both"],
+    )
+    def test_a_loss_with_weight_0_is_not_computed(
+        self, crops: ReIDSplit, unused: list[str], frozen_epochs: int
+    ) -> None:
+        settings: dict[str, object] = {name: _FailingLoss() for name in unused}
+        settings.update({f"{name}_weight": 0.0 for name in unused})
+
+        history = _train(_small_module(), crops, freeze_backbone_epochs=frozen_epochs, **settings)
+
+        assert [history[0][f"train/{name}"] for name in unused] == [0.0] * len(unused)
 
     def test_prints_one_line_per_epoch(self, crops: ReIDSplit, capsys: pytest.CaptureFixture[str]) -> None:
         _train(_small_module(), crops, epochs=2, lr=1e-3, verbose=True)
@@ -277,6 +414,31 @@ class TestOutputDir:
 
         reloaded = ReIDModel.from_pretrained(str(output_dir / "last"), device="cpu")
 
+        for name, value in model._backbone.state_dict().items():
+            assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
+
+    def test_a_nan_loss_raises_before_it_replaces_last(self, crops: ReIDSplit, tmp_path: Path) -> None:
+        model = _small_module()
+        one_epoch = copy.deepcopy(model)
+        _train(one_epoch, crops, classification_loss=_DivergingLoss())
+
+        with pytest.raises(RuntimeError, match="in epoch 2"):
+            _train(model, crops, epochs=2, output_dir=tmp_path / "out", classification_loss=_DivergingLoss())
+
+        reloaded = ReIDModel.from_pretrained(
+            str(tmp_path / "out" / "last"), architecture=_small_backbone(), device="cpu"
+        )
+        for name, value in one_epoch._backbone.state_dict().items():
+            assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
+        assert len((tmp_path / "out" / "metrics.csv").read_text().splitlines()) == 2  # the header and epoch 1
+
+    @pytest.mark.parametrize("build", [_tied_backbone, _channels_last_backbone], ids=["tied", "channels-last"])
+    def test_saves_tied_and_non_contiguous_weights(self, build: Callable[[], nn.Module], tmp_path: Path) -> None:
+        model = ReIDModel(build(), preprocessing=ReIDPreprocessing(input_size=(64, 32)), device="cpu")
+
+        model.save(str(tmp_path / "out"))
+
+        reloaded = ReIDModel.from_pretrained(str(tmp_path / "out"), architecture=build(), device="cpu")
         for name, value in model._backbone.state_dict().items():
             assert torch.equal(value, reloaded._backbone.state_dict()[name]), name
 
@@ -370,9 +532,17 @@ class TestInputGuards:
         with pytest.raises(TypeError, match="load_identity_folders"):
             _train(_osnet(), "crops/train")
 
-    def test_rejects_fewer_identities_than_identities_per_batch(self) -> None:
+    @pytest.mark.filterwarnings("ignore:Skipping 2 of the 8 images")
+    @pytest.mark.parametrize(
+        "pids",
+        [
+            pytest.param([0, 0, 1, 1, 2, 2], id="too-few"),
+            pytest.param([0, 0, 1, 1, 2, 2, -1, -1], id="too-few-once-junk-is-skipped"),
+        ],
+    )
+    def test_rejects_fewer_identities_than_identities_per_batch(self, pids: list[int]) -> None:
         with pytest.raises(ValueError, match="identities_per_batch=4 needs at least 4 identities.*got 3"):
-            _train(_osnet(), _missing_crops([0, 0, 1, 1, 2, 2]), identities_per_batch=4)
+            _train(_osnet(), _missing_crops(pids), identities_per_batch=4)
 
     @pytest.mark.parametrize("argument", ["identities_per_batch", "crops_per_identity"])
     def test_batches_need_two_identities_and_two_crops_each(self, argument: str) -> None:
@@ -382,6 +552,21 @@ class TestInputGuards:
     def test_rejects_a_scheduler_train_cannot_step(self) -> None:
         with pytest.raises(ValueError, match="lr_scheduler=OneCycleLR can't run in train"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), lr_scheduler=OneCycleLR)
+
+    @pytest.mark.parametrize(
+        "lr_scheduler",
+        [MultiplicativeLR, type("UserScheduler", (MultiplicativeLR,), {})],
+        ids=["multiplicative", "subclass"],
+    )
+    def test_rejects_multiplicative_lr_after_a_warmup(self, lr_scheduler: type[LRScheduler]) -> None:
+        with pytest.raises(ValueError, match="warmup_epochs=0, or pass LambdaLR with the cumulative factor"):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                warmup_epochs=1,
+                lr_scheduler=lr_scheduler,
+                lr_scheduler_kwargs={"lr_lambda": lambda epoch: 0.5},
+            )
 
     def test_rejects_lr_scheduler_kwargs_without_a_scheduler(self) -> None:
         with pytest.raises(ValueError, match="lr_scheduler_kwargs needs an lr_scheduler"):

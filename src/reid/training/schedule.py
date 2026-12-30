@@ -42,7 +42,8 @@ def build_lr_schedule_with_warmup(
       ``lr / 100``. On short runs, the first drop comes after epoch 1 at the earliest, and the second at least one
       epoch after the first and after the warmup, so the run never takes both at once.
     - With ``lr_scheduler``, ``lr_scheduler(optimizer, **lr_scheduler_kwargs)`` takes over from ``lr`` at the first
-      epoch after the warmup, and is stepped once per epoch.
+      epoch after the warmup, and is stepped once per epoch. ``MultiplicativeLR`` is the exception: after a warmup it
+      applies its first factor to that epoch already, so ``train`` rejects the pair.
 
     Args:
         optimizer: The run's optimizer, holding ``lr``.
