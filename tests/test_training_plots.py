@@ -19,8 +19,8 @@ import numpy as np
 import pytest
 from matplotlib.figure import Figure
 
-from reid import plot_training_history
-from reid.training.plots import _project_with_pca, save_embeddings_plot
+from reid import ReIDSplit, plot_training_history
+from reid.training.plots import _project_with_pca, save_embeddings_plot, select_embeddings_plot_crops
 
 
 @pytest.fixture(autouse=True)
@@ -98,6 +98,25 @@ class TestTrainingHistory:
         assert _marked_epochs(figure)["validation"] == [best_epoch]
         assert [text.get_text().strip() for text in validation.texts] == [label]
 
+    def test_auto_marks_a_re_association_list_by_mrr(self) -> None:
+        history = [
+            {"epoch": 0, "val/rank1": 50.0, "val/mrr": 60.0},
+            {"epoch": 1, "lr": 0.1, "train/loss": 2.0, "val/rank1": 90.0, "val/mrr": 70.0},
+            {"epoch": 2, "lr": 0.1, "train/loss": 1.5, "val/rank1": 75.0, "val/mrr": 80.0},
+            {"epoch": 3, "lr": 0.1, "train/loss": 1.2, "val/rank1": 65.0, "val/mrr": 60.0},
+        ]
+
+        figure = plot_training_history(history)
+
+        assert _marked_epochs(figure) == {"losses": [2], "validation": [2], "learning rate": []}
+
+    def test_auto_marks_nothing_in_a_list_without_validation(self) -> None:
+        history = _history([None, None, None])[1:]  # without val_data, train returns no row for before training
+
+        figure = plot_training_history(history)
+
+        assert _marked_epochs(figure) == {"losses": [], "learning rate": []}
+
     @pytest.mark.parametrize("checkpoint_metric", ["auto", "map"])
     @pytest.mark.parametrize(
         ("scores", "marked"),
@@ -137,8 +156,59 @@ class TestTrainingHistory:
             plot_training_history(_history(scores), checkpoint_metric)
 
 
+def _val_data(pids: list[int]) -> ReIDSplit:
+    """A split whose images don't exist, each with its index as its path and camera ID."""
+    return ReIDSplit(
+        image_paths=[str(index) for index in range(len(pids))], pids=np.array(pids), camids=np.arange(len(pids))
+    )
+
+
+class TestCropSelection:
+    """The validation crops the embeddings plots show."""
+
+    @pytest.mark.parametrize(
+        ("pids", "num_people", "expected"),
+        [
+            pytest.param([7, 5, 2, 5, 7, 5], 2, [1, 3, 5, 0, 4], id="most-crops-first"),
+            # 20 people, since a sort that doesn't keep ties in order can still get a few right
+            pytest.param(list(range(19, -1, -1)), 3, [19, 18, 17], id="a-tie-goes-to-the-lower-ids"),
+            pytest.param([-1, -1, -1, 3, 5, 5], 1, [4, 5], id="no-junk-person"),
+        ],
+    )
+    def test_picks_the_people_with_the_most_crops(self, pids: list[int], num_people: int, expected: list[int]) -> None:
+        selected = select_embeddings_plot_crops(_val_data(pids), num_people)
+
+        assert selected.image_paths == tuple(str(index) for index in expected)
+        assert selected.pids.tolist() == [pids[index] for index in expected]
+        assert selected.camids.tolist() == expected
+
+    def test_spreads_20_crops_over_a_person_with_41(self) -> None:
+        selected = select_embeddings_plot_crops(_val_data([3] * 41), num_people=1)
+
+        crops = selected.camids
+        assert len(crops) == 20
+        assert (crops[0], crops[-1]) == (0, 40)
+        assert set(np.diff(crops)) <= {2, 3}  # 19 steps over 40 crops, so 2.1 crops each
+
+
 class TestEmbeddingsPlot:
     """The figure ``save_embeddings_plot`` writes."""
+
+    @pytest.mark.parametrize(("distance", "gaps"), [("cosine", [0, 0]), ("euclidean", [2, 1])])
+    def test_only_cosine_ignores_the_length_of_embeddings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, distance: str, gaps: list[float]
+    ) -> None:
+        saved: list[Figure] = []
+        monkeypatch.setattr(Figure, "savefig", lambda figure, path: saved.append(figure))
+        # Each person's 2 crops point the same way, person 0's at lengths 1 and 3 and person 1's at lengths 1 and 2.
+        # The projection of 2-number embeddings only turns them, so it keeps their distances
+        embeddings = np.array([[1.0, 0.0], [3.0, 0.0], [0.0, 1.0], [0.0, 2.0]])
+
+        save_embeddings_plot(embeddings, np.array([0, 0, 1, 1]), distance, "epoch 1", tmp_path / "epoch_01.png")
+
+        (axes,) = saved[0].axes
+        points_by_person = [np.asarray(scatter.get_offsets()) for scatter in axes.collections]
+        assert [np.linalg.norm(first - second) for first, second in points_by_person] == pytest.approx(gaps, abs=1e-6)
 
     @pytest.mark.parametrize(("num_people", "has_legend"), [(20, True), (21, False)])
     def test_has_a_legend_up_to_20_people(
@@ -156,6 +226,14 @@ class TestEmbeddingsPlot:
 
 class TestProjection:
     """The 2-D points of the embeddings plots."""
+
+    def test_points_are_the_offsets_from_the_mean_along_the_widest_directions(self) -> None:
+        # Around a mean of (5, 5, 5), the first number varies most, then the second, and the third not at all
+        embeddings = np.array([[3, 0, 0], [-3, 0, 0], [0, 1, 0], [0, -1, 0]]) + 5.0
+
+        points = _project_with_pca(embeddings)
+
+        np.testing.assert_allclose(points, [[3, 0], [-3, 0], [0, 1], [0, -1]], atol=1e-12)
 
     @pytest.mark.parametrize(
         ("embeddings", "expected"),

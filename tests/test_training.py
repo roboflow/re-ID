@@ -955,6 +955,10 @@ class TestInputGuards:
         with pytest.raises(ValueError, match=f"{argument} must be an integer of at least 2"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), **{argument: 1})
 
+    def test_rejects_a_negative_plot_identities(self) -> None:
+        with pytest.raises(ValueError, match="plot_identities must be an integer of at least 0"):
+            _train(_osnet(), _missing_crops([0, 0, 1, 1]), plot_identities=-1)
+
     def test_rejects_a_scheduler_train_cannot_step(self) -> None:
         with pytest.raises(ValueError, match="lr_scheduler=OneCycleLR can't run in train"):
             _train(_osnet(), _missing_crops([0, 0, 1, 1]), lr_scheduler=OneCycleLR)
