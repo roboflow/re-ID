@@ -239,9 +239,7 @@ import timm
 
 from reid import ReIDModel
 
-model = ReIDModel.from_pretrained(
-    "runs/sportsmot/best", architecture=timm.create_model("convnext_tiny", num_classes=0)
-)
+model = ReIDModel.from_pretrained("runs/sportsmot/best", architecture=timm.create_model("convnext_tiny", num_classes=0))
 ```
 
 With `val_data` and `output_dir`, `train` also plots the validation embeddings after every epoch, as in [Watch the embeddings separate](training.md#watch-the-embeddings-separate).
