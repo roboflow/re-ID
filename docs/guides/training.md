@@ -103,30 +103,32 @@ history = model.train(train_crops, val_data=val_crops, freeze_backbone_epochs=0)
 
 The defaults train a pretrained OSNet well, so start with them and change one setting at a time, comparing runs on the validation score.
 
-| Parameter                             | What it sets                                      | When to change it                                                             |
-| :------------------------------------ | :------------------------------------------------ | :---------------------------------------------------------------------------- |
-| `epochs`                              | Number of epochs                                  | Raise it while the validation score still rises at the end of a run           |
-| `steps_per_epoch`                     | Batches per epoch                                 | Set it when an epoch over the whole set takes too long to validate often      |
-| `lr`                                  | Learning rate after the warmup                    | Lower it when the loss jumps or validation drops early                        |
-| `warmup_epochs`                       | Epochs the learning rate takes to reach `lr`      | Raise it when the first epochs are unstable                                   |
-| `lr_scheduler`, `lr_scheduler_kwargs` | How the learning rate changes after the warmup    | Pass a scheduler from `torch.optim.lr_scheduler` to replace the default drops |
-| `optimizer`, `optimizer_kwargs`       | The optimizer and its settings                    | Pass any `torch.optim` optimizer, such as `SGD` with `{"momentum": 0.9}`      |
-| `weight_decay`                        | The optimizer's weight decay                      | Raise it when the model overfits the training identities                      |
-| `freeze_backbone_epochs`              | Epochs that train only the last layers            | Set it to `0` to train from scratch                                           |
-| `classification_loss`                 | Loss on the classification of training identities | Pass another loss, such as `CrossEntropyLoss` with other `label_smoothing`    |
-| `embedding_loss`                      | Loss on the embeddings                            | Raise the `TripletLoss` margin to push identities further apart               |
-| `classification_loss_weight`          | How much the classification loss counts           | Set it to `0` to train with the embedding loss alone                          |
-| `embedding_loss_weight`               | How much the embedding loss counts                | Set it to `0` to train with the classification loss alone                     |
-| `augmentations`                       | Random changes applied to each training crop      | Add or remove `torchvision.transforms` to match the variation in your footage |
-| `num_workers`                         | Processes that load and augment crops             | Raise it when the GPU waits for data                                          |
+| Parameter                             | What it sets                                      | When to change it                                                                                               |
+| :------------------------------------ | :------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
+| `epochs`                              | Number of epochs                                  | Raise it while the validation score still rises at the end of a run                                             |
+| `steps_per_epoch`                     | Batches per epoch                                 | Set it when an epoch over the whole set takes too long to validate often                                        |
+| `lr`                                  | Learning rate after the warmup                    | Lower it when the loss jumps or validation drops early                                                          |
+| `warmup_epochs`                       | Epochs the learning rate takes to reach `lr`      | Raise it when the first epochs are unstable                                                                     |
+| `lr_scheduler`, `lr_scheduler_kwargs` | How the learning rate changes after the warmup    | Pass a scheduler from `torch.optim.lr_scheduler` that steps once per epoch, to replace the default drops        |
+| `optimizer`, `optimizer_kwargs`       | The optimizer and its settings                    | Pass another `torch.optim` optimizer that takes `lr` and `weight_decay`, such as `SGD` with `{"momentum": 0.9}` |
+| `weight_decay`                        | The optimizer's weight decay                      | Raise it when the model overfits the training identities                                                        |
+| `freeze_backbone_epochs`              | Epochs that train only the last layers            | Set it to `0` to train from scratch                                                                             |
+| `classification_loss`                 | Loss on the classification of training identities | Pass another loss, such as `CrossEntropyLoss` with other `label_smoothing`                                      |
+| `embedding_loss`                      | Loss on the embeddings                            | Raise the `TripletLoss` margin to push identities further apart                                                 |
+| `classification_loss_weight`          | How much the classification loss counts           | Set it to `0` to train with the embedding loss alone                                                            |
+| `embedding_loss_weight`               | How much the embedding loss counts                | Set it to `0` to train with the classification loss alone                                                       |
+| `augmentations`                       | Random changes applied to each training crop      | Add or remove `torchvision.transforms` to match the variation in your footage                                   |
+| `num_workers`                         | Processes that load and augment crops             | Raise it when the GPU waits for data                                                                            |
 
-After the warmup, the learning rate drops to a tenth three quarters of the way through the run and again at seven eighths, which is where the last gains in the [training output](#validate-and-read-the-training-output) come from. To use another schedule, pass the scheduler class and its arguments. `train` steps it once per epoch:
+After the warmup, the learning rate drops to a tenth three quarters of the way through the run and again at seven eighths, which is where the last gains in the [training output](#validate-and-read-the-training-output) come from. `train` builds the optimizer and the scheduler itself and steps the scheduler once per epoch, with no score, so it raises an error for `ReduceLROnPlateau`, `OneCycleLR`, `CyclicLR`, `ChainedScheduler` and `SequentialLR`. To use another schedule, pass the scheduler class and its arguments:
 
 ```python
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 history = model.train(train_crops, epochs=20, lr_scheduler=CosineAnnealingLR, lr_scheduler_kwargs={"T_max": 15})
 ```
+
+`train` builds the optimizer with `lr` and `weight_decay` and steps it without a closure, so `LBFGS`, for example, doesn't work.
 
 ## Validate and read the training output
 

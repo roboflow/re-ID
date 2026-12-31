@@ -183,7 +183,7 @@ To validate a model for tracking, we need to score it the way a tracker uses it.
 ```python
 from reid import ReassociationProtocol
 
-history = model.train(train_crops, val_data=val_crops, val_protocol=ReassociationProtocol())
+history = model.train(train_crops, output_dir="runs/my_run", val_data=val_crops, val_protocol=ReassociationProtocol())
 ```
 
 MRR also gives credit when the right match comes a close second, so it keeps moving as training improves the ranking, while Rank-1 only changes when a match reaches first place. `train` prints and plots both. To keep the epoch with the best Rank-1 instead, pass `checkpoint_metric="rank1"`.
