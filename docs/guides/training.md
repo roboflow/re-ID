@@ -22,6 +22,16 @@ A pretrained model knows what people look like in general, but not the objects i
 pip install reid
 ```
 
+!!! note "Not every version has `train`"
+
+    `train` needs a release newer than 0.1.0. Until one is out, install `reid` from GitHub:
+
+    ```bash
+    pip install git+https://github.com/roboflow/re-ID.git
+    ```
+
+    If you already have `reid`, run `pip uninstall -y reid` first. The code on GitHub is still numbered 0.1.0, so pip would keep the copy you have.
+
 ---
 
 ## Quickstart
@@ -67,7 +77,7 @@ history = model.train(train_crops, val_data=val_crops, identities_per_batch=8, c
 
 More identities per batch give each crop more identities to be separated from, and more crops per identity show each one in more poses and light. Both cost memory, since a batch holds `identities_per_batch * crops_per_identity` crops.
 
-An epoch is as many batches as the crops fill, so it draws about as many crops as the set holds. Within an epoch, no crop of an identity repeats until all of that identity's crops have been used. Since identities are drawn uniformly rather than by how many crops they have, an identity with many crops may not get through all of them in an epoch, and one with few might go through its crops more than once. Re-ID datasets are usually small enough for epochs of that size, such as the 12,936 training images of 751 people in Market-1501.
+An epoch is as many batches as the crops fill, so it draws about as many crops as the set holds. Within an epoch, an identity's crops are drawn in a shuffled order without repeats, and reshuffled once fewer than `crops_per_identity` are left. Since identities are drawn uniformly rather than by how many crops they have, an identity with many crops may not get through all of them in an epoch, and one with few might go through its crops more than once. Re-ID datasets are usually small enough for epochs of that size, such as the 12,936 training images of 751 people in Market-1501.
 
 ## Start from a pretrained model
 
@@ -165,15 +175,15 @@ PCA is fitted again for every plot, so compare how tight each color is and how f
 
 The run folder holds everything a run produces:
 
-| Path                   | Contents                                                                                        |
-| :--------------------- | :---------------------------------------------------------------------------------------------- |
-| `last/`                | The model after the last epoch                                                                  |
-| `best/`                | The epoch with the highest `checkpoint_metric` on `val_data`                                    |
-| `metrics.csv`          | One row per epoch, the same rows `train` returns                                                |
-| `training_config.json` | Every argument of the run, including the validation protocol and the metric that picked `best/` |
-| `embeddings/`          | One embeddings plot per epoch                                                                   |
+| Path                   | Contents                                                                                                               |
+| :--------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| `last/`                | The model after the last epoch                                                                                         |
+| `best/`                | The epoch with the highest `checkpoint_metric` on `val_data`                                                           |
+| `metrics.csv`          | One row per epoch, after a row with the scores before training when there is `val_data`. The same rows `train` returns |
+| `training_config.json` | The run's settings, including the validation protocol and the metric that picked `best/`                               |
+| `embeddings/`          | With `val_data`, one embeddings plot from before training and one per epoch, unless `plot_identities=0`                |
 
-Both `last/` and `best/` load with `ReIDModel.from_pretrained`. So that a new run never overwrites an old one, `train` refuses an `output_dir` that already holds a run.
+Both `last/` and `best/` load with `ReIDModel.from_pretrained`. For a run on a model built from your own module, such as one made with `timm.create_model`, pass that module again as `architecture`, as [Train a model for tracking](training-for-tracking.md#train-and-validate-the-model) does. So that a new run never overwrites an old one, `train` refuses an `output_dir` that already holds a run.
 
 ## Results
 

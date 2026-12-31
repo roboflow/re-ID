@@ -29,6 +29,18 @@ Everything else, from the pretrained model to the hyperparameters and the run fo
 pip install reid
 ```
 
+!!! note "Not every version has what this guide uses"
+
+    `train` needs a release newer than 0.1.0. Until one is out, install `reid` from GitHub:
+
+    ```bash
+    pip install git+https://github.com/roboflow/re-ID.git
+    ```
+
+    If you already have `reid`, run `pip uninstall -y reid` first. The code on GitHub is still numbered 0.1.0, so pip would keep the copy you have.
+
+    Our recipe passes `classification_loss_per_sequence=True` to `train`. [Pull request #37](https://github.com/roboflow/re-ID/pull/37) adds that argument, and in a version without it `train` raises a `TypeError`. Until your version has it, leave the argument out. The model then trains with the classification loss over all identities, the baseline in [Results](#results).
+
 ---
 
 ## Quickstart
@@ -55,7 +67,7 @@ history = model.train(
     epochs=20,
     steps_per_epoch=1000,
     lr=3e-5,
-    classification_loss_per_sequence=True,
+    classification_loss_per_sequence=True,  # needs pull request #37, see Install
 )
 ```
 
@@ -65,7 +77,7 @@ To run these steps end to end on SportsMOT and track a clip with the trained mod
 
 ## Convert tracking data into a Re-ID dataset
 
-To turn a tracking dataset in the [MOT format](https://trackers.roboflow.com/develop/evaluations/download/#output) into a Re-ID dataset, use `generate_mot_patches`. It crops every box into one folder per track, named `<sequence>_<track_id>`, with one crop per frame. `load_identity_folders` then reads the folders back with one identity per track.
+To turn a tracking dataset in the [MOT format](https://trackers.roboflow.com/develop/evaluations/evaluate/#data-format), with a `gt/gt.txt` file and an `img1/` frame folder per sequence, into a Re-ID dataset, use `generate_mot_patches`. It crops every box into one folder per track, named `<sequence>_<track_id>`, with one crop per frame. `load_identity_folders` then reads the folders back with one identity per track.
 
 ```python
 from reid import load_identity_folders
@@ -75,7 +87,7 @@ generate_mot_patches(mot_root="/path/to/sportsmot/train", output_dir="/path/to/t
 train_crops = load_identity_folders("/path/to/train")
 ```
 
-By default, `generate_mot_patches` keeps only the first half of each sequence, frames 1 to L // 2 + 1 of a sequence of L frames, so you can validate on the other half with `split="val_half"` when you have no other sequences. When your validation set has sequences of its own, as SportsMOT's does, pass `split="full"` to crop every frame.
+By default, `generate_mot_patches` keeps only the first half of each sequence, frames 1 to L // 2 + 1 of a sequence of L frames, so you can validate on the other half with `split="val_half"` when you have no other sequences. Both half splits read L from each sequence's `seqinfo.ini`. When your validation set has sequences of its own, as SportsMOT's does, pass `split="full"` to crop every frame.
 
 We suggest keeping all the clips of one video in the same split. Clips of one video show the same people, often under different track IDs, so a model validated on a clip of a training video is scored on people it already learned, and the score says little about new footage.
 
@@ -102,9 +114,10 @@ The model's learning is directly tied to what it sees during training. The tripl
 
 **Most of the identities it compares are easy to tell apart.** A tracker has to tell apart the objects in one scene, such as teammates in the same uniform under the same light and camera. Against every identity in the set, a crop is mostly separated from players of other games, who differ in their uniform or the court.
 
-To keep the classification loss inside each sequence, turn on `classification_loss_per_sequence`. It compares each crop only with the identities of its own sequence, which are known to be different people and are the ones a tracker could confuse it with:
+To keep the classification loss inside each sequence, turn on `classification_loss_per_sequence`, which [not every version has yet](#install). It compares each crop only with the identities of its own sequence, which are known to be different people and are the ones a tracker could confuse it with:
 
 ```python
+# Needs pull request #37, see Install
 history = model.train(train_crops, val_data=val_crops, classification_loss_per_sequence=True)
 ```
 
@@ -118,9 +131,9 @@ The triplet loss doesn't change, and still compares each crop with the other ide
     history = model.train(train_crops, val_data=val_crops, sample_per_sequence=True)
     ```
 
-    Those are the crops a tracker really has to tell apart, and the hardest ones, so we expected the model to learn to tell identities apart inside a sequence better. That didn't happen as we hoped. On ConvNeXt-tiny it did a bit better than batches from the whole set, mostly at long gaps, but computing the classification loss per sequence did better still, and turning on both was worse than the loss alone at short gaps and no better at long ones. On the two models with BatchNorm it was worse than the default at every gap.
+    Those are the crops a tracker really has to tell apart, and the hardest ones, so we expected the model to learn to tell identities apart inside a sequence better. That didn't happen as we hoped. On ConvNeXt-tiny it did a bit better than batches from the whole set, mostly at long gaps, but computing the classification loss per sequence did better still, and turning on both was worse than the loss alone at 30 and 90 frames and about the same at 150 and 300 (74.0 and 70.5 against 74.1 and 69.9). On the two models with BatchNorm it was worse than the default at every gap.
 
-    The tables below show the numbers for three models fine-tuned on SportsMOT train each way, as Rank-1 (%) on SportsMOT validation by frame gap, with the best of each column in bold:
+    The tables below show the numbers for three models fine-tuned on SportsMOT train each way, as Rank-1 (%) on SportsMOT validation by frame gap, with the best of each column in bold. Validation also picked each model's epoch, so these are model-selection scores, unlike the test-split results under [Tracking](#tracking):
 
     === "ConvNeXt-tiny (LayerNorm)"
 
@@ -155,7 +168,7 @@ The triplet loss doesn't change, and still compares each crop with the other ide
 
         Training FastReID SBS from the `fastreid_mot17_sbs50` checkpoint.
 
-    Each row is one training run with seed 42, the default of `train`.
+    Each row is one training run with seed 42, the default of `train`. ConvNeXt-tiny and FastReID SBS trained on a T4 GPU. For OSNet x1.0, Default and Both trained on an L4 and the other two rows on a T4.
 
     The reason is that batches only change what the triplet loss compares. The classification loss compares each crop with all 639 identities of SportsMOT train at every step, whatever the batch holds, so it keeps both problems unless it is computed per sequence. That is why our recipe uses the classification loss per sequence and leaves batches from one sequence out. Batches from one sequence may still help on data where every sequence looks very different from the others, since there a mixed batch is too easy to teach the model much, but we haven't tested that.
 
@@ -165,7 +178,7 @@ This guide covers tracking with one camera, where each sequence numbers its own 
 
 ## Train and validate the model
 
-To validate a model for tracking, we need to score it the way a tracker uses it. A tracker links an object to one of the boxes in the frames that follow. So `ReassociationProtocol` takes a box and ranks the boxes of the same sequence a fixed gap later, 30 frames by default, by how close their embeddings are. `rank1` is the percentage of boxes whose closest match is the right one. For `mrr`, each box scores 1/r, where r is the rank of the right match, averaged over the boxes. Pass it as `val_protocol`, and `train` keeps the epoch with the highest MRR in `best/`:
+To validate a model for tracking, we need to score it the way a tracker uses it. A tracker links an object to one of the boxes in the frames that follow. So `ReassociationProtocol` takes the boxes in every 60th frame as queries (`query_stride`), and ranks for each one the boxes of the same sequence a fixed gap later, 30 frames by default (`gap_frames`), by how close their embeddings are. A query is scored only when its object is among at least two boxes in that later frame. `rank1` is the percentage of queries whose closest match is the right one. For `mrr`, each query scores 1/r, where r is the rank of the right match, averaged over the queries. Pass the protocol as `val_protocol`, and `train` keeps the epoch with the highest MRR in `best/`:
 
 ```python
 from reid import ReassociationProtocol
@@ -187,11 +200,11 @@ history = model.train(
     epochs=20,
     steps_per_epoch=1000,
     lr=3e-5,
-    classification_loss_per_sequence=True,
+    classification_loss_per_sequence=True,  # needs pull request #37, see Install
 )
 ```
 
-prints:
+prints the lines below. Without `classification_loss_per_sequence`, the numbers differ.
 
 ```text
 before training  val/rank1 39.78  val/mrr 56.55
@@ -219,6 +232,18 @@ fig = plot_training_history("runs/sportsmot")
 
 At the beginning, the validation curves start flat because the backbone stays frozen for the first 3 epochs, as `freeze_backbone_epochs` sets, and only the new classification layer learns. The backbone is what produces the embeddings, so validation stays at its starting values until it unfreezes at epoch 4, when Rank-1 jumps to 79.0 and MRR to 87.2. The learning rate warms up over the first 5 epochs, holds at 3e-5, and drops to a tenth at epochs 16 and 18, as the bottom panel shows. Validation peaks at epoch 10 with an MRR of 90.70 and stays within 1.4 of it afterwards, so `train` keeps epoch 10 in `best/`.
 
+The model itself ends on the last epoch, so load `best/` to use the best one. For a model built from a `timm` module, the folder records only the module's class name, so pass the same module again as `architecture`:
+
+```python
+import timm
+
+from reid import ReIDModel
+
+model = ReIDModel.from_pretrained(
+    "runs/sportsmot/best", architecture=timm.create_model("convnext_tiny", num_classes=0)
+)
+```
+
 With `val_data` and `output_dir`, `train` also plots the validation embeddings after every epoch, as in [Watch the embeddings separate](training.md#watch-the-embeddings-separate).
 
 ## Results
@@ -227,7 +252,9 @@ This section shows the results of the choices explained above, to find out what 
 
 ### Re-association
 
-How often the right player ranks first on SportsMOT val as the gap between frames grows.
+How often the right player ranks first on SportsMOT val as the gap between frames grows. Val also picked each model's epoch, so these are model-selection scores. The [Tracking](#tracking) table below is measured on the test split, for ConvNeXt-tiny.
+
+For the tables here, ConvNeXt-tiny and FastReID SBS trained on a T4 GPU. For OSNet x1.0, the run with the classification loss over all identities used an L4 and the one with the loss per sequence a T4, so that comparison crosses GPU types.
 
 === "ConvNeXt-tiny"
 
@@ -256,11 +283,11 @@ How often the right player ranks first on SportsMOT val as the gap between frame
 
     Training FastReID SBS from the `fastreid_mot17_sbs50` checkpoint.
 
-On all three models, the classification loss per sequence helps more at longer gaps, and at 300 frames it ranks the right player first 4.6 to 6.5 points more often. At 30 frames the two losses are close on ConvNeXt-tiny and FastReID SBS. OSNet gives up 1.7 points there, but gains 3.2 to 4.6 from 90 frames on. On DanceTrack, where no person appears in two videos, it made no measurable difference at any gap, so it pays off when the same people appear in several sequences.
+On all three models, the classification loss per sequence helps more at longer gaps, and at 300 frames it ranks the right player first 4.6 to 6.5 points more often. At 30 frames the two losses are close on ConvNeXt-tiny and FastReID SBS. OSNet gives up 1.7 points there, but gains 3.2 to 4.6 from 90 frames on. On DanceTrack, where no person appears in two videos, ConvNeXt-tiny, trained with seeds 42 and 1, showed no clear difference between the two losses at any gap, so the loss per sequence pays off when the same people appear in several sequences.
 
 ### Tracking
 
-BoT-SORT on the SportsMOT test split, without Re-ID and with ConvNeXt-tiny trained both ways, using the same detections and motion parameters. We tuned each model's Re-ID settings on val with the [trackers tuner](https://trackers.roboflow.com/develop/guides/tune/), then tracked the test split once.
+BoT-SORT on the SportsMOT test split, without Re-ID and with ConvNeXt-tiny trained both ways, using the same detections and motion parameters. We tuned each model's Re-ID settings on val with the [trackers tuner](https://trackers.roboflow.com/develop/guides/tune/), tracked both with the same values, listed in the configuration below, then tracked the test split once.
 
 | Re-ID model                                                  |   HOTA   |   IDF1   |   MOTA   |
 | :----------------------------------------------------------- | :------: | :------: | :------: |
@@ -270,11 +297,11 @@ BoT-SORT on the SportsMOT test split, without Re-ID and with ConvNeXt-tiny train
 
 Re-ID trained with our recipe adds 9.6 HOTA and 15.4 IDF1 to BoT-SORT. The classification loss per sequence accounts for 1.9 HOTA and 3.1 IDF1 of that, for 0.3 MOTA.
 
-Most of what Re-ID adds here comes from two tracker settings. BoT-SORT only consults appearance for a track and a detection whose boxes overlap enough, as `proximity_threshold` sets. While a player is lost, their predicted box keeps moving, so after a long gap it barely overlaps where they reappear. Any threshold below 1.0 then blocks the match. At exactly 1.0 the overlap check is off, and a lost player can come back on appearance alone. A long `lost_track_buffer` keeps the lost track waiting for them longer before it is dropped. Together, the two took val HOTA from about 84 to 89 and 90. A tuner that searches `proximity_threshold` over a continuous range almost never lands on exactly 1.0, so try 1.0 on its own.
+Most of what Re-ID adds here comes from two tracker settings. BoT-SORT only consults appearance for a track and a detection whose boxes overlap enough, as `proximity_threshold` sets. While a player is lost, their predicted box keeps moving, so after a long gap it barely overlaps where they reappear. Any threshold below 1.0 then blocks the match. At exactly 1.0 the overlap check is off, and a lost player can come back on appearance alone. A long `lost_track_buffer` keeps the lost track waiting for them longer before it is dropped. Together, the two took val HOTA from about 84 to 89 and 90. A tuner that searches `proximity_threshold` over a continuous range almost never lands on exactly 1.0, so try 1.0 on its own on footage like this. The trackers tuner also searches `lost_track_buffer` only from 10 to 91 by default, so to try longer buffers, pass a wider range with its `--search_space` option.
 
 ??? info "Training and tracking configuration"
 
-    Both models were trained with the settings below, with the other arguments of `train` at their defaults, and differ only in `classification_loss_per_sequence`. All runs use the same YOLOX detections and the BoT-SORT motion parameters from the [tracker comparison](https://trackers.roboflow.com/develop/evaluations/results/).
+    Both models were trained with the settings below, with the other arguments of `train` at their defaults, and differ only in `classification_loss_per_sequence`. It is `false` by default, so to train the baseline, leave the argument out, which also works in a version without it. All runs use the same YOLOX detections and the BoT-SORT motion parameters from the [tracker comparison](https://trackers.roboflow.com/develop/evaluations/results/).
 
     ```yaml
     Training:
@@ -305,4 +332,4 @@ Most of what Re-ID adds here comes from two tracker settings. BoT-SORT only cons
 
 ## Takeaway
 
-Cut the crops with `generate_mot_patches`, keep epochs short with `steps_per_epoch`, and when the same people appear in several sequences, train with `classification_loss_per_sequence=True`. Validate with `ReassociationProtocol` so `best/` holds the epoch that re-associates best. In BoT-SORT, try `proximity_threshold=1.0` with a long `lost_track_buffer`, so lost players can come back on appearance alone.
+Cut the crops with `generate_mot_patches`, keep epochs short with `steps_per_epoch`, and when the same people appear in several sequences, train with `classification_loss_per_sequence=True`, [once your version has it](#install). Validate with `ReassociationProtocol` so `best/` holds the epoch that re-associates best. In BoT-SORT, when objects leave the frame and return or the camera moves a lot, try `proximity_threshold=1.0` with a long `lost_track_buffer`, so lost objects can come back on appearance alone. When they stay in view, keep the default 0.5, as [Choosing a proximity threshold](https://trackers.roboflow.com/develop/guides/reid/#choosing-a-proximity-threshold) explains.
