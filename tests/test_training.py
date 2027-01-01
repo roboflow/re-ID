@@ -397,6 +397,31 @@ class TestTraining:
 
         assert loss.shapes == [(4, 2), (4, 2)]  # once per sequence, its 4 crops against its 2 identities
 
+    def test_both_per_sequence_flags_train_together_and_are_recorded(self, tmp_path: Path) -> None:
+        # The person alone in sequence a is left out, so the kept people are numbered again: 0 and 1 in b, 2 and 3 in c
+        crops = _sequence_crops(tmp_path / "crops", {"a": 1, "b": 2, "c": 2})
+        classification_loss, embedding_loss = _LogitsShapeLoss(), _RecordingLoss()
+
+        with pytest.warns(UserWarning, match="Sequences with a single identity"):
+            _train(
+                _small_module(),
+                crops,
+                sample_per_sequence=True,
+                classification_loss_per_sequence=True,
+                identities_per_batch=4,  # room for every kept identity, so a batch that mixed sequences would show
+                steps_per_epoch=4,
+                classification_loss=classification_loss,
+                embedding_loss=embedding_loss,
+                output_dir=tmp_path / "out",
+            )
+
+        assert classification_loss.shapes == [(4, 2)] * 4  # once per batch, its 4 crops against its 2 identities
+        for batch in embedding_loss.batches:
+            assert batch in ({0, 1}, {2, 3})
+        config = json.loads((tmp_path / "out" / "training_config.json").read_text(encoding="utf-8"))
+        assert config["sample_per_sequence"] is True
+        assert config["classification_loss_per_sequence"] is True
+
     @pytest.mark.parametrize("weight", [0.5, torch.tensor(0.5)], ids=["float", "tensor"])
     def test_classification_loss_per_sequence_accepts_a_loss_with_a_number_as_weight(
         self, tmp_path: Path, weight: float | torch.Tensor
