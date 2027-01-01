@@ -838,8 +838,9 @@ class ReIDModel:
                     "it is called on one sequence's identities at a time and the weights cover all of them. Build it "
                     "without weight."
                 )
+            # PyTorch's losses take an int. A custom loss may hold something else, whose meaning isn't known here
             ignore_index = getattr(classification_loss, "ignore_index", None)
-            if ignore_index is not None and ignore_index >= 0:
+            if isinstance(ignore_index, int) and ignore_index >= 0:
                 raise ValueError(
                     "classification_loss_per_sequence=True needs a classification_loss that ignores no identity, since "
                     "labels are numbered from 0 inside each sequence, so an index would ignore another identity in "

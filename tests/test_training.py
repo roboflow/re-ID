@@ -402,7 +402,7 @@ class TestTraining:
         crops = _sequence_crops(tmp_path / "crops", {"a": 1, "b": 2, "c": 2})
         classification_loss, embedding_loss = _LogitsShapeLoss(), _RecordingLoss()
 
-        with pytest.warns(UserWarning, match="Sequences with a single identity"):
+        with pytest.warns(UserWarning, match="Sequences with a single identity .* be left out of training"):
             _train(
                 _small_module(),
                 crops,
@@ -429,6 +429,18 @@ class TestTraining:
         crops = _sequence_crops(tmp_path / "crops", {"a": 2})
         loss = _LogitsShapeLoss()
         loss.weight = weight  # a multiplier of the loss, not class weights
+
+        _train(_small_module(), crops, classification_loss=loss, classification_loss_per_sequence=True)
+
+        assert loss.shapes == [(4, 2)]
+
+    @pytest.mark.parametrize("ignore_index", [[-1], (), torch.tensor([-100, -1])], ids=["list", "empty", "tensor"])
+    def test_classification_loss_per_sequence_accepts_custom_loss_with_non_integer_ignore_index(
+        self, tmp_path: Path, ignore_index: object
+    ) -> None:
+        crops = _sequence_crops(tmp_path / "crops", {"a": 2})
+        loss = _LogitsShapeLoss()
+        loss.ignore_index = ignore_index
 
         _train(_small_module(), crops, classification_loss=loss, classification_loss_per_sequence=True)
 
