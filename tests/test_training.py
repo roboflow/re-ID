@@ -1226,12 +1226,15 @@ class TestInputGuards:
                 classification_loss_per_sequence=True,
             )
 
-    def test_rejects_a_classification_loss_that_ignores_an_identity_with_classification_loss_per_sequence(self) -> None:
+    @pytest.mark.parametrize("ignore_index", [0, np.int64(0), torch.tensor(0)], ids=["int", "numpy", "tensor"])
+    def test_rejects_a_classification_loss_that_ignores_an_identity_with_classification_loss_per_sequence(
+        self, ignore_index: int | np.int64 | torch.Tensor
+    ) -> None:
         with pytest.raises(ValueError, match="ignores no identity.*but got ignore_index=0"):
             _train(
                 _osnet(),
                 _missing_crops([0, 0, 1, 1]),
-                classification_loss=nn.CrossEntropyLoss(ignore_index=0),
+                classification_loss=nn.CrossEntropyLoss(ignore_index=ignore_index),
                 classification_loss_per_sequence=True,
             )
 

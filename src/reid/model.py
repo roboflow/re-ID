@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import os
 import random
 import tempfile
@@ -838,9 +839,13 @@ class ReIDModel:
                     "it is called on one sequence's identities at a time and the weights cover all of them. Build it "
                     "without weight."
                 )
-            # PyTorch's losses take an int. A custom loss may hold something else, whose meaning isn't known here
             ignore_index = getattr(classification_loss, "ignore_index", None)
-            if isinstance(ignore_index, int) and ignore_index >= 0:
+            try:
+                # PyTorch's losses take any integer, such as a NumPy one or a tensor with a single integer
+                ignores_an_identity = operator.index(ignore_index) >= 0
+            except TypeError:  # None, or what a custom loss may hold, such as a list, whose meaning isn't known here
+                ignores_an_identity = False
+            if ignores_an_identity:
                 raise ValueError(
                     "classification_loss_per_sequence=True needs a classification_loss that ignores no identity, since "
                     "labels are numbered from 0 inside each sequence, so an index would ignore another identity in "
