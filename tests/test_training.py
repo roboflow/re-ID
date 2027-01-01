@@ -397,13 +397,33 @@ class TestTraining:
 
         assert loss.shapes == [(4, 2), (4, 2)]  # once per sequence, its 4 crops against its 2 identities
 
-    @pytest.mark.parametrize("flag", ["sample_per_sequence", "classification_loss_per_sequence"])
+    @pytest.mark.parametrize("weight", [0.5, torch.tensor(0.5)], ids=["float", "tensor"])
+    def test_classification_loss_per_sequence_accepts_a_loss_with_a_number_as_weight(
+        self, tmp_path: Path, weight: float | torch.Tensor
+    ) -> None:
+        crops = _sequence_crops(tmp_path / "crops", {"a": 2})
+        loss = _LogitsShapeLoss()
+        loss.weight = weight  # a multiplier of the loss, not class weights
+
+        _train(_small_module(), crops, classification_loss=loss, classification_loss_per_sequence=True)
+
+        assert loss.shapes == [(4, 2)]
+
+    @pytest.mark.parametrize(
+        ("flag", "consequence"),
+        [
+            ("sample_per_sequence", "be left out of training"),
+            ("classification_loss_per_sequence", "get no classification loss"),
+        ],
+    )
     def test_warns_of_a_sequence_with_a_single_identity_with_a_per_sequence_flag(
-        self, tmp_path: Path, flag: str
+        self, tmp_path: Path, flag: str, consequence: str
     ) -> None:
         crops = _sequence_crops(tmp_path / "crops", {"a": 2, "b": 1})
 
-        with pytest.warns(UserWarning, match="Sequences with a single identity have no other identity.*: b."):
+        with pytest.warns(
+            UserWarning, match=rf"Sequences with a single identity .*: b\. Their crops will {consequence}"
+        ):
             _train(_small_module(), crops, **{flag: True})
 
     def test_sample_per_sequence_leaves_out_a_sequence_with_a_single_identity(self, tmp_path: Path) -> None:
@@ -1166,6 +1186,15 @@ class TestInputGuards:
                 _osnet(),
                 _missing_crops([0, 0, 1, 1]),
                 classification_loss=nn.CrossEntropyLoss(weight=torch.ones(2)),
+                classification_loss_per_sequence=True,
+            )
+
+    def test_rejects_a_classification_loss_that_ignores_an_identity_with_classification_loss_per_sequence(self) -> None:
+        with pytest.raises(ValueError, match="ignores no identity.*but got ignore_index=0"):
+            _train(
+                _osnet(),
+                _missing_crops([0, 0, 1, 1]),
+                classification_loss=nn.CrossEntropyLoss(ignore_index=0),
                 classification_loss_per_sequence=True,
             )
 

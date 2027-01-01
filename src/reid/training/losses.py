@@ -56,7 +56,8 @@ class _ClassificationLossPerSequence(nn.Module):
     """A classification loss that compares each crop only with the identities of the crop's own sequence.
 
     For each sequence in the batch, ``loss`` is called on that sequence's crops, with the logits of that sequence's
-    identities only, and each crop's label replaced by its ID inside the sequence.
+    identities only, and each crop's label replaced by its ID inside the sequence, numbered from 0. So ``loss`` can't
+    refer to an identity by its label, such as with an ``ignore_index`` of 0 or more.
     The result is the mean of these losses weighted by each sequence's number of crops, so ``loss`` must average over
     its crops. The crops of a sequence with a single identity are skipped, so they give no classification loss but
     still count in the mean.

@@ -402,15 +402,16 @@ class ReIDModel:
                 epoch's length, and its person gets no output in the classification layer. ``False`` mixes
                 sequences.
             classification_loss_per_sequence: Compute ``classification_loss`` for each crop against the identities
-                of its own sequence only, for tracking crops where a person ID only holds inside its sequence, so a
-                person who appears in two sequences under two IDs isn't pushed away from themself. The sequence is
-                read from each crop's path, as for ``sample_per_sequence``, each sequence needs its own person IDs
-                too, and the two can be on together.
-                ``classification_loss`` is then called once for each sequence in the batch, with that sequence's
-                crops and the logits of its identities only. So it must average over the crops it gets, with
-                ``reduction="mean"``, and it can't hold anything sized to every identity, such as class weights. A
-                sequence with a single identity gives its crops no classification loss, with a warning. ``False``
-                compares each crop with every identity.
+                of its own sequence only, for tracking crops where a person ID only holds inside its sequence, so
+                this loss doesn't push a person who appears in two sequences under two IDs away from themself.
+                ``embedding_loss`` still compares crops of different sequences, unless ``sample_per_sequence`` is on
+                too. The sequence is read from each crop's path, as for ``sample_per_sequence``, and each sequence
+                needs its own person IDs too. ``classification_loss`` is then called once for each sequence in the
+                batch, with that sequence's crops, the logits of its identities only, and labels numbered from 0 inside
+                the sequence. So it must average over the crops it gets, with ``reduction="mean"``, and it can't hold
+                anything tied to one identity or sized to all of them, such as an ``ignore_index`` of 0 or more or
+                class weights. A sequence with a single identity gives its crops no classification loss, with a
+                warning. ``False`` compares each crop with every identity.
             plot_identities: Number of validation people the embeddings plots in ``output_dir/embeddings/`` show,
                 those with the most crops. A plot of more than 20 people has no legend, since it wouldn't fit and
                 many of the colors look alike. ``0`` saves no plots.
@@ -435,11 +436,11 @@ class ReIDModel:
                 fewer identities than ``identities_per_batch``. With ``sample_per_sequence`` or
                 ``classification_loss_per_sequence``, also if a crop's path doesn't name its sequence, a person ID has
                 crops in more than one sequence, or no sequence holds 2 identities. With
-                ``classification_loss_per_sequence``, also if ``classification_loss`` holds class weights or has a
-                ``reduction`` other than ``"mean"``. With ``val_data``, also if ``checkpoint_metric`` isn't a metric of
-                ``val_protocol``, or is ``"auto"`` with a protocol other than ``RetrievalProtocol`` or
-                ``ReassociationProtocol``, or if the protocol's ``metric_values`` returns other metrics than its
-                ``metric_names``.
+                ``classification_loss_per_sequence``, also if ``classification_loss`` holds class weights, or has an
+                ``ignore_index`` of 0 or more or a ``reduction`` other than ``"mean"``. With ``val_data``, also if
+                ``checkpoint_metric`` isn't a metric of ``val_protocol``, or is ``"auto"`` with a protocol other than
+                ``RetrievalProtocol`` or ``ReassociationProtocol``, or if the protocol's ``metric_values`` returns
+                other metrics than its ``metric_names``.
             Exception: Any error ``evaluate`` raises at a validation ends the run, such as ``FileNotFoundError`` for a
                 missing image or ``ValueError`` for non-finite embeddings after an epoch diverges. A failure after an
                 epoch still writes that epoch's row to ``metrics.csv``, with blank scores.
@@ -496,9 +497,10 @@ class ReIDModel:
                     "sequence in train_data holds a single identity. Leave them off for this data."
                 )
             if single:
+                consequence = "be left out of training" if sample_per_sequence else "get no classification loss"
                 warnings.warn(
                     "Sequences with a single identity have no other identity of their sequence to compare their crops "
-                    f"with: {', '.join(single)}.",
+                    f"with: {', '.join(single)}. Their crops will {consequence}.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -827,11 +829,21 @@ class ReIDModel:
                     f"since it is called on one sequence's crops at a time, but got reduction={reduction!r}. "
                     'Build classification_loss with reduction="mean".'
                 )
-            if getattr(classification_loss, "weight", None) is not None:
+            # Class weights are a tensor with a value per identity. A single number multiplies the whole loss, which
+            # fits any number of identities
+            weight = getattr(classification_loss, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.ndim > 0:
                 raise ValueError(
                     "classification_loss_per_sequence=True needs a classification_loss without class weights, since "
                     "it is called on one sequence's identities at a time and the weights cover all of them. Build it "
                     "without weight."
+                )
+            ignore_index = getattr(classification_loss, "ignore_index", None)
+            if ignore_index is not None and ignore_index >= 0:
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss that ignores no identity, since "
+                    "labels are numbered from 0 inside each sequence, so an index would ignore another identity in "
+                    f"each one, but got ignore_index={ignore_index}. Build it without ignore_index."
                 )
         validate_int_at_least(plot_identities, "plot_identities", 0)
         child_names = {name for name, _ in self._backbone.named_children()}
