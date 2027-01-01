@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
 import os
 import random
 import tempfile
@@ -40,15 +41,16 @@ from reid.catalog import ModelCard, save_model_config
 from reid.checks import validate_int_at_least, validate_positive_int
 from reid.crop_dataset import CropDataset
 from reid.data import ReIDSplit
+from reid.data.mot import _read_sequence_identities
 from reid.eval import EvaluationProtocol, ReassociationProtocol, ReIDResult, RetrievalProtocol
 from reid.eval.metrics import _compute_reid_metrics, distance_matrix
 from reid.loaders import load_state_dict, resolve_load_plan, resolve_weights
 from reid.preprocessing import ReIDPreprocessing
 from reid.training.epoch import LOSS_NAMES, train_one_epoch
-from reid.training.losses import TripletLoss
+from reid.training.losses import TripletLoss, _ClassificationLossPerSequence
 from reid.training.outputs import append_metrics_row, format_epoch_line, write_training_config
 from reid.training.plots import save_embeddings_plot, select_embeddings_plot_crops, show_in_notebook
-from reid.training.sampling import PKSampler, build_sequence_groups, drop_ungrouped_crops
+from reid.training.sampling import PKSampler, drop_ungrouped_crops
 from reid.training.schedule import SCHEDULERS_TRAIN_CANNOT_STEP, build_lr_schedule_with_warmup
 from reid.training.transforms import build_train_transform
 
@@ -303,6 +305,7 @@ class ReIDModel:
         val_protocol: EvaluationProtocol | None = None,
         checkpoint_metric: str | None = "auto",
         sample_per_sequence: bool = False,
+        classification_loss_per_sequence: bool = False,
         plot_identities: int = 10,
     ) -> list[dict[str, float]]:
         """Fine-tune this model on identity crops in place on its ``device``, and return each epoch's losses and scores.
@@ -399,6 +402,17 @@ class ReIDModel:
                 pass. A sequence with a single identity is left out, with a warning. Its crops don't count in the
                 epoch's length, and its person gets no output in the classification layer. ``False`` mixes
                 sequences.
+            classification_loss_per_sequence: Compute ``classification_loss`` for each crop against the identities
+                of its own sequence only, for tracking crops where a person ID only holds inside its sequence, so
+                this loss doesn't push a person who appears in two sequences under two IDs away from themself.
+                ``embedding_loss`` still compares crops of different sequences, unless ``sample_per_sequence`` is on
+                too. The sequence is read from each crop's path, as for ``sample_per_sequence``, and each sequence
+                needs its own person IDs too. ``classification_loss`` is then called once for each sequence in the
+                batch, with that sequence's crops, the logits of its identities only, and labels numbered from 0 inside
+                the sequence. So it must average over the crops it gets, with ``reduction="mean"``, and it can't hold
+                anything tied to one identity or sized to all of them, such as an ``ignore_index`` of 0 or more or
+                class weights. A sequence with a single identity gives its crops no classification loss, with a
+                warning. ``False`` compares each crop with every identity.
             plot_identities: Number of validation people the embeddings plots in ``output_dir/embeddings/`` show,
                 those with the most crops. A plot of more than 20 people has no legend, since it wouldn't fit and
                 many of the colors look alike. ``0`` saves no plots.
@@ -420,11 +434,14 @@ class ReIDModel:
                 come without ``lr_scheduler``, ``trainable_when_frozen`` names a module the backbone doesn't have, the
                 augmentations change the crop's size, or ``output_dir`` holds another run's ``last/``, ``best/``,
                 ``metrics.csv`` or ``embeddings/``. Without ``sample_per_sequence``, also if ``train_data`` holds
-                fewer identities than ``identities_per_batch``. With it, also if a crop's path doesn't name its
-                sequence, a person ID has crops in more than one sequence, or no sequence holds 2 identities. With
-                ``val_data``, also if ``checkpoint_metric`` isn't a metric of ``val_protocol``, or is ``"auto"`` with a
-                protocol other than ``RetrievalProtocol`` or ``ReassociationProtocol``, or if the protocol's
-                ``metric_values`` returns other metrics than its ``metric_names``.
+                fewer identities than ``identities_per_batch``. With ``sample_per_sequence`` or
+                ``classification_loss_per_sequence``, also if a crop's path doesn't name its sequence, a person ID has
+                crops in more than one sequence, or no sequence holds 2 identities. With
+                ``classification_loss_per_sequence``, also if ``classification_loss`` holds class weights, or has an
+                ``ignore_index`` of 0 or more or a ``reduction`` other than ``"mean"``. With ``val_data``, also if
+                ``checkpoint_metric`` isn't a metric of ``val_protocol``, or is ``"auto"`` with a protocol other than
+                ``RetrievalProtocol`` or ``ReassociationProtocol``, or if the protocol's ``metric_values`` returns
+                other metrics than its ``metric_names``.
             Exception: Any error ``evaluate`` raises at a validation ends the run, such as ``FileNotFoundError`` for a
                 missing image or ``ValueError`` for non-finite embeddings after an epoch diverges. A failure after an
                 epoch still writes that epoch's row to ``metrics.csv``, with blank scores.
@@ -458,7 +475,9 @@ class ReIDModel:
             lr_scheduler,
             lr_scheduler_kwargs,
             freeze_backbone_epochs,
+            classification_loss=classification_loss,
             sample_per_sequence=sample_per_sequence,
+            classification_loss_per_sequence=classification_loss_per_sequence,
         )
         transform = build_train_transform(self._preprocessing, augmentations)
 
@@ -467,16 +486,49 @@ class ReIDModel:
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-        # Drop the crops of sequences with a single identity, which no batch uses, so nothing below counts them
-        groups = None
+        # Group the people by sequence, read from their crops' paths, when an argument needs it
+        sequence_to_pids = None
+        if sample_per_sequence or classification_loss_per_sequence:
+            sequence_to_pids = _read_sequence_identities(train_data.image_paths, train_data.pids)
+            single = sorted(sequence for sequence, pids in sequence_to_pids.items() if len(pids) == 1)
+            if len(single) == len(sequence_to_pids):
+                raise ValueError(
+                    "sample_per_sequence and classification_loss_per_sequence need a sequence with at least 2 "
+                    "identities, since they compare each crop with the other identities of its sequence, but each "
+                    "sequence in train_data holds a single identity. Leave them off for this data."
+                )
+            if single:
+                consequence = "be left out of training" if sample_per_sequence else "get no classification loss"
+                warnings.warn(
+                    "Sequences with a single identity have no other identity of their sequence to compare their crops "
+                    f"with: {', '.join(single)}. Their crops will {consequence}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        # With sample_per_sequence, each batch comes from one sequence and needs 2 identities, so drop the crops of
+        # sequences with a single identity, which no batch uses, so nothing below counts them
         if sample_per_sequence:
-            groups = build_sequence_groups(train_data.image_paths, train_data.pids)
-            train_data = drop_ungrouped_crops(train_data, groups)
+            sequence_to_pids = {sequence: pids for sequence, pids in sequence_to_pids.items() if len(pids) >= 2}
+            train_data = drop_ungrouped_crops(train_data, list(sequence_to_pids.values()))
+
+        # Number the identities from 0. The sampler and the classification loss take these labels, so turn the person
+        # IDs of each sequence into labels
+        identities, labels = np.unique(train_data.pids, return_inverse=True)
+        sequence_to_labels = None
+        if sequence_to_pids is not None:
+            sequence_to_labels = {
+                sequence: np.searchsorted(identities, pids).tolist() for sequence, pids in sequence_to_pids.items()
+            }
+        groups = list(sequence_to_labels.values()) if sample_per_sequence else None
+
+        # With classification_loss_per_sequence, each crop is compared only with its own sequence's identities, so a
+        # sequence with a single identity gives its crops no classification loss
+        classification_loss_in_use = classification_loss
+        if classification_loss_per_sequence:
+            classification_loss_in_use = _ClassificationLossPerSequence(classification_loss, sequence_to_labels)
 
         # Batches of identities_per_batch identities with crops_per_identity crops each
-        identities, labels = np.unique(train_data.pids, return_inverse=True)
-        # The sampler draws labels, so turn the person IDs in the groups into labels
-        groups = [np.searchsorted(identities, group).tolist() for group in groups] if groups is not None else None
         if steps_per_epoch is None:
             num_batches = max(1, len(train_data) // (identities_per_batch * crops_per_identity))
         else:
@@ -493,7 +545,7 @@ class ReIDModel:
 
         # The new classification head, the optimizer over it and the backbone, the schedule and mixed precision
         head = self._classification_head(len(identities))
-        classification_loss.to(self._device)  # a loss may hold tensors, such as class weights
+        classification_loss_in_use.to(self._device)  # a loss may hold tensors, such as class weights
         embedding_loss.to(self._device)
         parameters = [*self._backbone.parameters(), *head.parameters()]
         optimizer_instance = optimizer(parameters, lr=lr, weight_decay=weight_decay, **(optimizer_kwargs or {}))
@@ -520,6 +572,7 @@ class ReIDModel:
                 "identities_per_batch": identities_per_batch,
                 "crops_per_identity": crops_per_identity,
                 "sample_per_sequence": sample_per_sequence,
+                "classification_loss_per_sequence": classification_loss_per_sequence,
                 "lr": lr,
                 "warmup_epochs": warmup_epochs,
                 "weight_decay": weight_decay,
@@ -573,7 +626,7 @@ class ReIDModel:
                     scaler,
                     device=self._device,
                     mixed_precision=use_mixed_precision,
-                    classification_loss=classification_loss,
+                    classification_loss=classification_loss_in_use,
                     embedding_loss=embedding_loss,
                     classification_loss_weight=classification_loss_weight,
                     embedding_loss_weight=embedding_loss_weight,
@@ -724,7 +777,9 @@ class ReIDModel:
         lr_scheduler_kwargs: dict[str, object] | None,
         freeze_backbone_epochs: int,
         *,
+        classification_loss: nn.Module,
         sample_per_sequence: bool,
+        classification_loss_per_sequence: bool,
     ) -> None:
         """Raise if the arguments of ``ReIDModel.train`` can't make a run, and warn about runs that would surprise."""
         if not isinstance(train_data, ReIDSplit):
@@ -746,7 +801,7 @@ class ReIDModel:
         # The embedding loss compares crops of one identity with crops of others, so a batch needs 2 of each.
         validate_int_at_least(identities_per_batch, "identities_per_batch", 2)
         validate_int_at_least(crops_per_identity, "crops_per_identity", 2)
-        # With sample_per_sequence, a small sequence gives smaller batches, and build_sequence_groups checks its size
+        # With sample_per_sequence, a small sequence gives smaller batches, and train checks its size
         num_identities = len(np.unique(train_data.pids))
         if not sample_per_sequence and num_identities < identities_per_batch:
             raise ValueError(
@@ -765,6 +820,37 @@ class ReIDModel:
         if lr_scheduler is None and lr_scheduler_kwargs is not None:
             raise ValueError("lr_scheduler_kwargs needs an lr_scheduler to pass them to.")
         validate_int_at_least(freeze_backbone_epochs, "freeze_backbone_epochs", 0)
+        # The loss is called on one sequence's crops and identities at a time, and each result is weighted by its
+        # number of crops.
+        if classification_loss_per_sequence:
+            reduction = getattr(classification_loss, "reduction", "mean")
+            if reduction != "mean":
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss that averages over the crops, "
+                    f"since it is called on one sequence's crops at a time, but got reduction={reduction!r}. "
+                    'Build classification_loss with reduction="mean".'
+                )
+            # Class weights are a tensor with a value per identity. A single number multiplies the whole loss, which
+            # fits any number of identities
+            weight = getattr(classification_loss, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.ndim > 0:
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss without class weights, since "
+                    "it is called on one sequence's identities at a time and the weights cover all of them. Build it "
+                    "without weight."
+                )
+            ignore_index = getattr(classification_loss, "ignore_index", None)
+            try:
+                # PyTorch's losses take any integer, such as a NumPy one or a tensor with a single integer
+                ignores_an_identity = operator.index(ignore_index) >= 0
+            except TypeError:  # None, or what a custom loss may hold, such as a list, whose meaning isn't known here
+                ignores_an_identity = False
+            if ignores_an_identity:
+                raise ValueError(
+                    "classification_loss_per_sequence=True needs a classification_loss that ignores no identity, since "
+                    "labels are numbered from 0 inside each sequence, so an index would ignore another identity in "
+                    f"each one, but got ignore_index={ignore_index}. Build it without ignore_index."
+                )
         validate_int_at_least(plot_identities, "plot_identities", 0)
         child_names = {name for name, _ in self._backbone.named_children()}
         unknown = set(getattr(self._backbone, "trainable_when_frozen", ())) - child_names

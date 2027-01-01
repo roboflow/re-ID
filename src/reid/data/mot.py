@@ -84,6 +84,48 @@ def _parse_crop_path(path: Path) -> tuple[str, int, int]:
     return sequence, track_id, int(frame)
 
 
+def _read_sequence_identities(image_paths: Sequence[str], pids: np.ndarray) -> dict[str, list[int]]:
+    """Read each identity's sequence from the paths of its crops, and group the identities by sequence.
+
+    A crop's path names its sequence, ``{sequence}_{track}/{sequence}_{frame}.jpg`` as ``generate_mot_patches``
+    writes it. An identity's crops must all come from one sequence.
+
+    Args:
+        image_paths: Path of each crop.
+        pids: Person ID of each crop.
+
+    Returns:
+        The person IDs of each sequence, keyed by the sequence's name.
+
+    Raises:
+        ValueError: If a path doesn't name its sequence, or a person ID has crops in more than one sequence.
+    """
+    # Read each identity's sequence from the paths of its crops
+    identity_to_sequence: dict[int, str] = {}
+    for path, pid in zip(image_paths, pids.tolist()):
+        try:
+            sequence, _, _ = _parse_crop_path(Path(path))
+        except ValueError as error:
+            raise ValueError(
+                "sample_per_sequence and classification_loss_per_sequence read each crop's sequence from its path, "
+                "named {sequence}_{track}/{sequence}_{frame}.jpg as generate_mot_patches writes it, but got "
+                f"{path}. Leave them off for crops named another way."
+            ) from error
+        first_sequence = identity_to_sequence.setdefault(pid, sequence)
+        if sequence != first_sequence:
+            raise ValueError(
+                "sample_per_sequence and classification_loss_per_sequence need each sequence to have its own person "
+                f"IDs, but person ID {pid} has crops in both {first_sequence} and {sequence}. Renumber the person IDs "
+                "so that no two sequences share one, or leave them off."
+            )
+
+    # Group the identities by sequence
+    sequence_to_identities: dict[str, list[int]] = {}
+    for identity, sequence in identity_to_sequence.items():
+        sequence_to_identities.setdefault(sequence, []).append(identity)
+    return sequence_to_identities
+
+
 @dataclass
 class PatchGenerationStats:
     """Summary counts from :func:`generate_mot_patches`."""
