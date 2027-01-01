@@ -4,16 +4,18 @@
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
 
-"""PK batch sampling for re-ID training, and the per-sequence groups it can draw from."""
+"""PK batch sampling for re-ID training, and the split of crops its per-sequence groups use."""
 
 from __future__ import annotations
 
 import random
 from collections.abc import Iterator, Sequence
 
+import numpy as np
 from torch.utils.data import Sampler
 
 from reid.data.identity_crops import _indices_by_label
+from reid.data.splits import ReIDSplit
 
 
 class PKSampler(Sampler[list[int]]):
@@ -92,3 +94,14 @@ class PKSampler(Sampler[list[int]]):
             unused = self._rng.sample(crops, len(crops))
         unused_crops[identity] = unused[self._crops_per_identity :]
         return unused[: self._crops_per_identity]
+
+
+def drop_ungrouped_crops(split: ReIDSplit, groups: Sequence[Sequence[int]]) -> ReIDSplit:
+    """Return a new split with only the crops of the people in ``groups``, which hold person IDs."""
+    kept = np.isin(split.pids, np.concatenate(groups))
+    return ReIDSplit(
+        image_paths=np.asarray(split.image_paths)[kept].tolist(),
+        pids=split.pids[kept],
+        camids=split.camids[kept],
+        gallery_junk_pids=split.gallery_junk_pids,
+    )
